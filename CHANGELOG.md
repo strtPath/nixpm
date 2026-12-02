@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+nixpm learned to read and write the modern `nix profile` backend, so it
+keeps working on machines where `nix-env` and `nix-channel` are deprecated
+(issue #13).
+
+- The backend is picked once per run from what `$XDG_STATE_HOME/nix/profiles/profile`
+  actually resolves to: a `*-user-environment` store path means nix-env,
+  a `*-profile` store path means nix profile. Only a machine with no
+  profile link at all falls back to asking `nix --version`.
+- `install`, `remove`, `list`, `list-derivations`, `upgrade`, `update`,
+  `apps` and `info` all dispatch per backend. On v2 the verbs speak
+  `nix profile`, and nothing anywhere calls `nix-env` or `nix-channel`.
+- `update` on v2 pins nixpkgs through `nix registry pin` (a locked flake
+  tarball), with one automatic remove-and-repin if the registry holds a
+  stale locked entry. A channel name in `NIXPM_NIXPKGS` now fails up
+  front on v2 with a message naming the fix.
+- `info` on v2 treats the flake registry as the only source of truth:
+  no channel-import fallback, no `nix-env -qaA` last resort.
+
 ## v0.3.1
 
 Small machines can no longer be bricked by nixpm's own good intentions.

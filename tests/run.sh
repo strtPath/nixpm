@@ -28,7 +28,7 @@ printf 'MemTotal:        8000000 kB\nMemAvailable:    3000000 kB\n' > "$TMP/mi_a
 # no-nix PATH: symlink farm of the externals nixpm shells out to, minus nix.
 mkdir -p "$TMP/corebin"
 for t in cat date stat mktemp awk sed grep sort tr head tail sleep find \
-         basename cut wc rm mv mkdir touch ln cp tee chmod sha256sum; do
+         basename cut wc rm mv mkdir touch ln cp tee chmod sha256sum jq readlink; do
   ln -s "$(command -v "$t")" "$TMP/corebin/$t"
 done
 NONIXPATH="$TMP/corebin"
@@ -38,6 +38,13 @@ mkdir -p "$TMP/shim"; : > "$TMP/log"
 cat > "$TMP/shim/nix" <<EOF
 #!/bin/bash
 echo "nix \$*" >> "$TMP/log"
+if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
+if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
+if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM_TEST_PIN_FAIL" ]]; then
+  echo "error: don't know how to set branch/tag name of input 'nixpkgs' in mode 'tarball'" >&2
+  exit 1
+fi
+if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm -f "\$NIXPM_TEST_PIN_FAIL"; fi
 for a in "\$@"; do [[ "\$a" == "search" ]] && { printf '* libc\n  The aXb C library\n'; exit 0; }; done
 exit 0
 EOF
@@ -52,6 +59,13 @@ echo "nix-channel \$*" >> "$TMP/log"
 exit 0
 EOF
 chmod +x "$TMP/shim"/*
+
+# issue #13 default fixture: a real v1-shaped profile link (store basename
+# ending -user-environment, the shape verified live) so backend detection
+# answers v1 with ZERO nix calls — every zero-nix-call assertion below
+# stays meaningful instead of accidentally passing on a probe.
+mkdir -p "$TMP/store/pkgs-user-environment" "$XDG_STATE_HOME/nix/profiles"
+ln -s "$TMP/store/pkgs-user-environment" "$XDG_STATE_HOME/nix/profiles/profile"
 
 # ---------- sourced-helper units ----------
 sed '$d' "$NIXPM" > "$TMP/helpers"
@@ -108,6 +122,24 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   grep -q 'upgrade <name>' "$TMP/g2.out" && ck ok ok "upgrade hint for upgrade op" || ck miss ok "upgrade hint"
   ( NIXPM_MEMINFO_FILE=$TMP/missing NIXPM_MIN_INDEX_MEM_MB=999999 _full_eval_gate 'x' ) 2>/dev/null
   ck "$?" 0 "unknown size never refuses"
+
+  step "issue #13: _detect_backend link shapes"
+  mkdir -p "$TMP/be/store" "$TMP/be/v1d" "$TMP/be/v2d" "$TMP/be/none" "$TMP/be/nest"
+  mkdir -p "$TMP/be/store/pkgs-user-environment" "$TMP/be/store/hm-profile"
+  ln -s "$TMP/be/store/pkgs-user-environment" "$TMP/be/v1d/profile"
+  ln -s "$TMP/be/store/hm-profile" "$TMP/be/v2d/profile"
+  ln -s profile-2-link "$TMP/be/nest/profile"
+  ln -s "$TMP/be/store/hm-profile" "$TMP/be/nest/profile-2-link"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/v1d _detect_backend)" v1 "nix-env link -> v1"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/v2d _detect_backend)" v2 "nix profile link -> v2 (live shape)"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/nest _detect_backend)" v2 "nested relative chain resolved fully"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH _detect_backend)" v1 "no link + silent nix -> v1, never guesses v2"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH NIXPM_TEST_NIX_VERSION=2.31.0 _detect_backend)" v2 "no link + nix 2.31 -> v2 (fresh box not stranded)"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH NIXPM_TEST_NIX_VERSION=2.14.1 _detect_backend)" v1 "no link + nix 2.14 -> v1"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH NIXPM_TEST_NIX_VERSION=2.15.0 _detect_backend)" v2 "threshold edge: 2.15 -> v2"
+  : > "$TMP/log"
+  NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH _detect_backend >/dev/null
+  grep -qx 'nix --version' "$TMP/log" && ck ok ok "unknown shape probes plain nix --version (non-vacuous, no _nix_x flags)" || ck "$(cat "$TMP/log")" "nix --version" "probe line exact"
 ) 2>/dev/null
 
 # ---------- CLI units ----------
@@ -115,7 +147,7 @@ run(){ PATH="$1" HOME="$H" "$BASH" "$NIXPM" "${@:2}" ; }
 
 step "CLI: R1/R2 no-nix preflight"
 r="$(run "$NONIXPATH" --version 2>&1)"; rc=$?
-ck "$rc|$(printf '%s' "$r" | grep -c 'nixpm 0.3.1')" "0|1" "--version works with no nix (R1)"
+ck "$rc|$(printf '%s' "$r" | grep -cE 'nixpm [0-9]')" "0|1" "--version works with no nix (R1)"
 r="$(run "$NONIXPATH" help 2>&1)"; rc=$?
 ck "$rc" 0 "help works with no nix (R1)"
 printf '%s' "$r" | grep -q '"info" refuse' && ck ok ok "help low-RAM note names info (#12 review)" || ck miss ok "help names info"
@@ -223,6 +255,88 @@ r="$(run "$TMP/shim:$NONIXPATH" apps 2>&1)"; rc=$?
 ck "$rc" 0 "apps rc=0 with 7 desktop files"
 n="$(printf '%s\n' "$r" | grep -c '^  .*\.desktop$')"
 ck "$n" 5 "apps caps listing at 5 without dying"
+
+step "issue #13: v2 backend CLI (real -profile link fixture)"
+VP="$TMP/v2prof"; mkdir -p "$VP" "$TMP/v2store/xyz-profile"
+ln -s "$TMP/v2store/xyz-profile" "$VP/profile"
+cat > "$TMP/plist" <<'EOF'
+{"version":1,"elements":{"9223372036854775807":{"active":true,"name":"hello","attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false},"3221225472":{"active":true,"name":null,"attrPath":"neovim","storePaths":["/nix/store/bbbaenevimstorehash0000-neovim-0.10.0-bin","/nix/store/ccccineovimstorehash000-neovim-0.10.0-man"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}
+EOF
+V2P="$TMP/shim:$NONIXPATH"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 0 "v2 list rc=0"
+printf '%s' "$r" | grep -q hello && printf '%s' "$r" | grep -q neovim && ck ok ok "v2 list shows both elements" || ck "$r" "hello+neovim" "v2 list content"
+grep -q 'nix-env' "$TMP/log" && ck "$(cat "$TMP/log")" "no-nix-env" "v2 list makes ZERO nix-env calls" || ck ok ok "v2 list never calls nix-env"
+grep -q 'profile list --json' "$TMP/log" && ck ok ok "v2 list reads nix profile list --json" || ck miss ok "profile list call logged"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "v2 install rc=0"
+grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "install -> nix profile install nixpkgs#hello" || ck "$(cat "$TMP/log")" "profile-install" "install call shape"
+grep -q 'nix-env -iA' "$TMP/log" && ck called ok "install makes NO nix-env -iA call" || ck ok ok "no nix-env -iA on v2"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
+ck "$rc" 0 "v2 remove rc=0"
+grep -q 'profile remove 9223372036854775807' "$TMP/log" && ck ok ok "remove resolves name to element key" || ck "$(cat "$TMP/log")" "profile-remove-key" "remove by element key"
+grep -q 'nix-env -e' "$TMP/log" && ck called ok "remove makes NO nix-env -e call" || ck ok ok "no nix-env -e on v2"
+
+: > "$TMP/log"; touch "$H/.cache/nixpm" 2>/dev/null || mkdir -p "$H/.cache/nixpm"
+touch "$TMP/stamp"; sleep 1.1
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "v2 update rc=0"
+grep -q 'registry pin nixpkgs' "$TMP/log" && ck ok ok "update -> nix registry pin nixpkgs" || ck "$(cat "$TMP/log")" "pin" "update pin call"
+grep -q 'nix-channel' "$TMP/log" && ck "$(cat "$TMP/log")" "no-channel" "v2 update makes ZERO nix-channel calls" || ck ok ok "zero nix-channel on v2"
+[[ "$H/.cache/nixpm/.last-update" -nt "$TMP/stamp" ]] && ck ok ok "marker mtime moved on v2 update" || ck missing ok "marker moved"
+
+printf 'locked\n' > "$TMP/pf"; : > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_PIN_FAIL="$TMP/pf" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "branch-pin retry recovers (rc=0)"
+[[ ! -f "$TMP/pf" ]] && ck ok ok "stale entry removed by retry" || ck present ok "pin-fail fixture consumed"
+awk '/registry remove nixpkgs/{r=NR} /registry pin nixpkgs\/nixos-24\.05/{p=NR} END{exit !(r && p && p>r)}' "$TMP/log" \
+  && ck ok ok "log: registry remove then SECOND pin of the branch ref" || ck "$(cat "$TMP/log")" "remove<pin" "retry ordering"
+printf '%s' "$r" | grep -q 'stale locked entry' && ck ok ok "warning names what happened" || ck "$r" "warn" "retry warning"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "channel name on v2 update rc=1"
+printf '%s' "$r" | grep -q 'indirect flake ref' && ck ok ok "die names the fix (indirect flake ref)" || ck "$r" "msg" "bad-ref message"
+[[ ! -s "$TMP/log" ]] && ck ok ok "died before ANY nix call (no probe: -profile link fixture)" || ck "$(cat "$TMP/log")" "empty" "bad-ref log stays empty"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 1 "channel name on v2 install rc=1"
+[[ ! -s "$TMP/log" ]] && ck ok ok "install also dies before any nix call" || ck "$(cat "$TMP/log")" "empty" "install bad-ref log empty"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "v2 targeted upgrade rc=0"
+grep -q 'profile upgrade 9223372036854775807' "$TMP/log" && ck ok ok "upgrade by element key" || ck "$(cat "$TMP/log")" "profile-upgrade" "upgrade call shape"
+grep -q 'nix-env -u' "$TMP/log" && ck called ok "targeted upgrade makes NO nix-env -u call" || ck ok ok "no nix-env -u on v2"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" info nosuchpkg 2>&1)"; rc=$?
+ck "$rc" 1 "v2 info missing pkg rc=1"
+ck "$(grep -c 'eval' "$TMP/log")" 1 "v2 info tries EXACTLY ONE eval (channel fallback skipped)"
+grep -q 'nix-env' "$TMP/log" && ck called ok "v2 info makes NO nix-env last-resort call" || ck ok ok "no nix-env last resort on v2"
+
+# Live-verified current schema: elements keyed by NAME with only
+# {active,priority,storePaths} — no name/attrPath/originalUrl fields.
+VP3="$TMP/v3prof"; mkdir -p "$VP3" "$TMP/v3store/xyz-profile"
+ln -s "$TMP/v3store/xyz-profile" "$VP3/profile"
+cat > "$TMP/plist3" <<'EOF'
+{"version":3,"elements":{"hello":{"active":true,"priority":5,"storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"]},"neovim":{"active":true,"priority":5,"storePaths":["/nix/store/bbbaenevimstorehash0000-neovim-0.10.0-bin"]}}}
+EOF
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 0 "schema-v3 list rc=0"
+printf '%s' "$r" | grep -q hello && printf '%s' "$r" | grep -q neovim && ck ok ok "schema-v3 names come from element keys" || ck "$r" "hello+neovim" "schema-v3 names"
+printf '%s' "$r" | grep -q '?' && ck "$r" "no-question-mark" "schema-v3 list never prints '?'" || ck ok ok "no '?' placeholder in schema-v3 list"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" remove neovim 2>&1)"; rc=$?
+ck "$rc" 0 "schema-v3 remove rc=0"
+grep -q 'profile remove neovim' "$TMP/log" && ck ok ok "schema-v3 remove uses the string key" || ck "$(cat "$TMP/log")" "profile-remove-neovim" "schema-v3 remove key"
+printf '%s' "$r" | grep -q 'cannot be checked' && ck "$r" "no-path-note" "schema-v3 raises no bogus path-element note" || ck ok ok "no path-element note when originalUrl is absent"
 
 step "R6 --no-restart both spellings"
 cat > "$TMP/shim/nix-env" <<EOF
