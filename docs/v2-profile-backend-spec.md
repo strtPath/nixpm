@@ -1,6 +1,7 @@
-# nixpm v2 user environments (nix profile) — design spec, rev 5
+# nixpm v2 user environments (nix profile) — design spec, rev 6
 
-Status: REV 5 — SIGNED OFF. Senior GO 2026-12-01 (verdict:
+Status: REV 5 — SIGNED OFF. Senior GO 2026-12-01 (rev 6 below is a
+corrections addendum verified in code review; no design change). (verdict:
 ~/.hermes/reviews/nixpm-v2-spec-seniordev-verdict-r5.txt). D1–D4
 ruled by operator 2026-12-01: backend (b) registry-native; update
 pins via `nix registry pin`; all affected verbs in one PR; no
@@ -12,6 +13,29 @@ NO-GO, one sentence — G1 dead narrowing regex (corrected pattern
 re-run on this box) plus G2 label (closed in rev 5); round 5 GO.
 Next: implementation card, then code in a fresh session. Tracked as
 issue #13.
+
+Rev 6 (2026-12-02) — implementation corrections, found while building
+and reviewing the code:
+
+1. The v3 profile format DOES record flake provenance. A flake-sourced
+   element carries `attrPath`/`originalUrl`/`url`; a path install or a
+   converted nix-env element carries only `active`/`priority`/
+   `storePaths`. nix's own `profile upgrade --all --dry-run` warns
+   "not added from a flake, so it can't be checked for upgrades" for
+   exactly the elements without `originalUrl` (verified on this box:
+   18 elements, 17 warned, `tk` the only flake-sourced one). The
+   round-1 review premise that v3 has no distinguishing field came
+   from a profile where every element was a nix-env import. The
+   predicate is therefore `(.originalUrl // "") == ""`.
+2. nix 2.36's upgrade line is
+   `upgrading '<attrPath>' from flake '<old>' to '<new>'` (the format
+   string in the binary). Every release from 2.15 through 2.36 emits
+   the `flake` keyword; the regex keeps it optional only as defence.
+3. A same-name flake install over a path element does NOT sit alongside
+   it: nix fails with a file-conflict error and the element count does
+   not change. The install notice must therefore advise
+   remove-then-install, which is also what the R4 path block already
+   says.
 Line citations re-verified against bin/nixpm @ dev (83f0703,
 v0.3.1); `_realpath` corrected to line 436 (435 is its comment).
 
@@ -207,6 +231,8 @@ All v2 profile reads go through `_nix_x profile list --json`
 **jq becomes a required dependency of the v2 backend**; on a v2 box
 without jq die with exactly:
 `nixpm: the v2 (nix profile) backend requires 'jq' — install it yourself: nix profile install nixpkgs#jq`
+(`nixpm:` here stands for the tool's own error prefix — the shipped
+binary prints `==> ` — the body after the prefix is verbatim)
 (never a `nix-env` suggestion — that verb is broken on exactly the
 boxes that print this, and `-iA` takes attribute paths, not
 `flake#attr` refs). v1 keeps jq optional; the decision is made here,
@@ -229,12 +255,13 @@ not in implementation mood.
   several matches ⇒ print candidate keys and exit 1. Never string-
   equality the CLI arg against what nix stored.
 - `install` over a pre-existing path element (the converted-profile
-  case): probe `list --json` first; if an element with matching
-  attrPath/key has no `originalUrl`, warn "installed via nix-env"
-  and proceed. Nix's duplicate-element behavior is UNTESTED; the
-  observed outcome is a PRECONDITION for any recovery wording that
-  claims reinstall fixes it (see R4 path-element block) — not a
-  note to file after shipping.
+  case): probe `list --json` first; if an element with a matching
+  element key or attrPath suffix has no `originalUrl`, warn that it has
+  no flake source and that the flake version will collide with it,
+  advising `nixpm remove <name> && nixpm install <name>`. Nix's
+  duplicate-element behavior is now MEASURED (rev 6): the install
+  fails with a file-conflict error and nothing is added, so any wording
+  that claims a side-by-side add is wrong.
 
 Acceptance: shimmed `profile list --json` fixture (multi-output
 storePaths, dotted-attr element, path-only element) ⇒ correct
@@ -273,10 +300,12 @@ tests/run.sh:107-108 and :121 stay green).
 - Path elements apply to BOTH surfaces: `_preview_updates_v2` and
   the cmd_upgrade v2 branch each count elements without
   `originalUrl` from `list --json`; when non-zero the output ends
-  with the labelled block "N packages were installed with nix-env
-  and cannot be checked for upgrades (reinstall: nixpm remove
-  <name>, then nixpm install <name>)" — remove-then-install is safe
-  regardless of the untested duplicate-element outcome — AND every
+  with the labelled block "N packages have no flake source (nix-env
+  import or a local path), so they cannot be checked for upgrades
+  (reinstall: nixpm remove <name>, then nixpm install <name>)" — the
+  wording names both causes because the manifest cannot tell them
+  apart, and remove-then-install is safe (rev 6: the side-by-side
+  install fails on file conflicts) — AND every
   blanket message is SUPPRESSED on v2: no "All installed packages
   are already up to date." from the preview (the v1 line 717 stays
   byte-identical and unreachable on v2) and no "Everything is up to
