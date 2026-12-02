@@ -168,7 +168,11 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   ck "$rc" 1 "failed dry run surfaces rc=1 (H2: no silent set -e abort)"
   printf '%s' "$out" | grep -q 'dry run failed' && ck ok ok "dry-run failure is reported" || ck "$out" "warn" "dry-run failure warning"
   out="$(pv "$TMP/up.path")"
-  printf '%s' "$out" | grep -q 'installed with nix-env and cannot be checked for upgrades' && ck ok ok "path-element block fires (B3-i, both surfaces)" || ck "$out" "path-note" "path-element block"
+  printf '%s' "$out" | grep -q 'no flake source' && ck ok ok "path-element block fires (B3-i, both surfaces)" || ck "$out" "path-note" "path-element block"
+  printf '%s\n' '{"version":3,"elements":{"a":{"active":true,"priority":5,"storePaths":["/nix/store/xxxastorehash000000000-a-1.0"]},"b":{"active":true,"attrPath":"legacyPackages.x86_64-linux.b","originalUrl":"flake:nixpkgs","outputs":null,"priority":5,"storePaths":["/nix/store/yyybstorehash000000000-b-2.0"],"url":"https://example/nixexprs.tar.zst"}}}' > "$TMP/up.v3mix"
+  out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.v3mix" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _v2_path_element_count)"
+  ck "$out" 1 "schema v3: only the element without originalUrl counts as non-flake (live-verified rule)"
+
 ) 2>/dev/null
 
 # ---------- CLI units ----------

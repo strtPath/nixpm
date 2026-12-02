@@ -613,14 +613,19 @@ _v2_match_keys() {
 # Installed elements sourced from local paths rather than a flake; `nix
 # profile upgrade` can never see them.
 _v2_path_element_count() {
-  _profile_list_json | jq -r '[(.elements // {})[] | select(has("originalUrl") and .originalUrl == null)] | length'
+  # The discriminator (verified live): a flake-sourced element carries
+  # originalUrl/attrPath/url; an element without originalUrl is exactly what
+  # nix's own dry run calls "not added from a flake, so it can't be checked
+  # for upgrades" — path installs AND elements a converted nix-env profile
+  # left without flake metadata. So: count elements with NO originalUrl.
+  _profile_list_json | jq -r '[(.elements // {})[] | select((.originalUrl // "") == "")] | length'
 }
 
 _v2_path_element_note() {
   if [[ "$1" -eq 1 ]]; then
-    info "1 package was installed with nix-env and cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
+    info "1 package has no flake source (nix-env import or a local path), so it cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
   else
-    info "$1 packages were installed with nix-env and cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
+    info "$1 packages have no flake source (nix-env import or a local path), so they cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
   fi
 }
 
@@ -720,10 +725,11 @@ _install_v2() {
   for pkg in "$@"; do
     json="$(_profile_list_json)" || return 1
     if printf '%s' "$json" | jq -e --arg p "$pkg" '
-        any((.elements // {})[];
-            ((.attrPath // "") | endswith("." + $p)) and (.originalUrl == null))' \
+        any((.elements // {}) | to_entries[];
+            (.key == $p or ((.value.attrPath // "") | endswith("." + $p)))
+            and ((.value.originalUrl // "") == ""))' \
         >/dev/null 2>&1; then
-      info "'${pkg}' is currently installed from a local path; 'nixpm install' adds a flake-sourced element alongside it and the old element stays."
+      info "'${pkg}' is installed without a flake source; 'nixpm install' adds a flake-tracked element alongside it and the old element stays."
     fi
     out "Installing ${pkg}..."
     if ! _nix_x profile install "${NIXPM_NIXPKGS}#${pkg}"; then
