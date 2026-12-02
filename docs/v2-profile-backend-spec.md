@@ -29,7 +29,8 @@ and reviewing the code:
    predicate is therefore `(.originalUrl // "") == ""`.
 2. nix 2.36's upgrade line is
    `upgrading '<attrPath>' from flake '<old>' to '<new>'` (the format
-   string in the binary); older releases may omit `flake`.
+   string in the binary). Every release from 2.15 through 2.36 emits
+   the `flake` keyword; the regex keeps it optional only as defence.
 3. A same-name flake install over a path element does NOT sit alongside
    it: nix fails with a file-conflict error and the element count does
    not change. The install notice must therefore advise
