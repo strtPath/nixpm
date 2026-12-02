@@ -1,14 +1,16 @@
-# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 4
+# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 5
 
-Status: REV 1 NO-GO, 8 blockers (seniordev 2026-12-02, verdict:
-~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r1.txt); rev 2
-closed B1–B8. REV 2/3 NO-GO round 2 (verdict:
-~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r2.txt): B2
-reopened — the 12-line cap, sliced from the block's tail, deleted
-the reason — and B9 new — D2's warn-once had no home (warn() is
-undefined when config loads). Rev 4 closes B2 + B9 and folds nits
-C1–C5; the reviewer commits to sign off in round 3 on those alone.
-Tracked as issue #17. D1–D4 ruled by the operator (2026-12-02);
+Status: round 1 NO-GO, 8 blockers (verdict:
+~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r1.txt), closed
+in rev 2; round 2 NO-GO (verdict -r2.txt: B2 reopen, B9 new, nits
+C1–C5), closed in rev 4; round 3 (verdict -r3.txt): B2 CLOSED, nits
+folded, all cites check out — one line left, B9's snippet warned on
+R1's own `:=false` default (`-n "false"` is true), so the unset-zero-
+warn fixture was unsatisfiable. Rev 5 fixes it: recognized OFF
+spellings (`false|no|0|off`) are silent off, warn only on genuinely
+unrecognised values — reviewer flagged this as their round-2 snippet
+trap; acceptance text was already right. Sign-off pending round 4 on
+this one line. Tracked as issue #17. D1–D4 ruled by the operator (2026-12-02);
 D3's window mechanics amended per round 2, ruled policy unchanged
 (see D3). Depends on: #16 (silent set-e abort), which lands first.
 Line citations re-verified against bin/nixpm @ dev (9f23b2e) by
@@ -101,7 +103,9 @@ R1 — the knob exists and is documented in both places knobs live.
 Current: config defaults at 47–53 (`: "${NIXPM_...:=default}"`; 44/46
 use the `:-` read form), sourced from `~/.config/nixpm/config`
 (41–42). No unfree setting.
-Change: `: "${NIXPM_ALLOW_UNFREE:=false}"` in that block; a line in
+Change: `: "${NIXPM_ALLOW_UNFREE:=false}"` in that block (`false` is
+a recognised OFF spelling — R2; warning on the default is B9's r3
+trailing defect); a line in
 the README config example (heading 174, fence 178–197) naming the
 accepted values (`true|1|yes`, per D2); and
 `cmd_help`'s Configuration block (1538–1546), which lists every other
@@ -117,17 +121,26 @@ upgrade --all` (858); `_nix_x profile upgrade "$key"` (876).
 Change: one helper next to `_nix_x` (176–179), e.g.
 
     _nix_x_unfree() {
-      if [[ "${NIXPM_ALLOW_UNFREE,,}" =~ ^(1|true|yes)$ ]]; then
+      local v="${NIXPM_ALLOW_UNFREE,,}"
+      if [[ "$v" =~ ^(1|true|yes)$ ]]; then
         NIXPKGS_ALLOW_UNFREE=1 _nix_x "$@" --impure
+      elif [[ -z "$v" || "$v" =~ ^(0|false|no|off)$ ]]; then
+        _nix_x "$@"
       else
-        if [[ -n "${NIXPM_ALLOW_UNFREE:-}" \
-              && -z "${_NIXPM_UNFREE_WARNED:-}" ]]; then
+        if [[ -z "${_NIXPM_UNFREE_WARNED:-}" ]]; then
           warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
           _NIXPM_UNFREE_WARNED=1
         fi
         _nix_x "$@"
       fi
     }
+
+Behaviour-verified with this exact snippet (bash, five cases):
+default/`false`/empty → silent off; `YES` → on, `--impure` appended;
+`tru` → exactly one warn line. The middle branch is load-bearing:
+`: "${NIXPM_ALLOW_UNFREE:=false}"` makes the *default* a non-empty
+value, so an `-n`-guarded warn fires on every default run (round-3
+probe: `env -u NIXPM_ALLOW_UNFREE` → `false not recognised`).
 
 Three hard mechanics, all verified on this box:
 * `--impure` is a SUBCOMMAND flag in nix 2.36 — appended as the last
@@ -142,7 +155,9 @@ Three hard mechanics, all verified on this box:
   `_NIXPM_UNFREE_WARNED` guard keeps the per-element loops
   (`_install_v2` :731, `_upgrade_v2` :861) to one warning per
   process, and the helper definition is already an allowed-diff
-  region (R5), so warn costs no extra surface.
+  region (R5), so warn costs no extra surface. OFF spellings
+  (`false|no|0|off`, case-insensitive) count as recognised-off and
+  stay silent — the R1 default is one of them.
 
 Switch exactly four call lines in three functions: 710, 741, 858,
 876. Do NOT switch the registry pin (649/664; line 684 is a comment)
@@ -156,7 +171,8 @@ line (`grep -qx`, see Testing) and knob-on fixture asserting
 helper predicate (mutation guard) fails at least one fixture per
 site. Grammar fixtures: `NIXPM_ALLOW_UNFREE=tru` → exactly one warn
 line naming the bad value, knob off; `=YES` → knob on, zero warn
-lines; unset/empty → off, zero warn lines.
+lines; unset (with the `:=false` default), empty, and `=false`/
+`=off`/`=0` → off, zero warn lines.
 
 R3 — upgrade failures print nix's reason (upgrade paths only).
 Current: `_upgrade_run_v2` discards the captured stderr (695–697).
@@ -278,7 +294,10 @@ D2 — knob value grammar. RULED (operator, 2026-12-02): accept
 `1|true|yes` case-insensitively; warn once on any other non-empty
 value ("NIXPM_ALLOW_UNFREE=<v> not recognised; treating as off") —
 the warning lives in the helper's guarded else, its only safe home
-(B9: `warn()` is defined at :70, after config load).
+(B9: `warn()` is defined at :70, after config load). Recognised OFF
+spellings (`false|no|0|off`) are silent off — "other non-empty value"
+means *unrecognised* ones; the default `false` must not self-warn
+(round-3 finding).
 nix's own convention is `1` (check-meta compares `getEnv
 "NIXPKGS_ALLOW_UNFREE" == "1"`), so users copying nix docs into the
 config would otherwise get a silent no-op. R4's hint text matches
