@@ -1,6 +1,7 @@
 # nixpm v2 user environments (nix profile) — design spec, rev 6
 
-Status: REV 5 — SIGNED OFF. Senior GO 2026-12-01 (verdict:
+Status: REV 5 — SIGNED OFF. Senior GO 2026-12-01 (rev 6 below is a
+corrections addendum verified in code review; no design change). (verdict:
 ~/.hermes/reviews/nixpm-v2-spec-seniordev-verdict-r5.txt). D1–D4
 ruled by operator 2026-12-01: backend (b) registry-native; update
 pins via `nix registry pin`; all affected verbs in one PR; no

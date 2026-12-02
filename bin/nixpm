@@ -524,6 +524,9 @@ _require_valid_nixpkgs_ref() {
   fi
 }
 
+# NOTE: `nix profile` has no config-file equivalent of nix-env's profile
+# selection; every v2 verb targets nix's default profile. NIXPM_PROFILE_DIR
+# steers backend detection (and the v1 paths), not the v2 write verbs.
 _profile_list_json() {
   if ! command -v jq >/dev/null 2>&1; then
     die "the v2 (nix profile) backend requires 'jq' — install it yourself: nix profile install nixpkgs#jq"
@@ -585,7 +588,8 @@ _v2_rev() {
 # nix 2.36's only upgrade-line format (format string in the binary):
 #   upgrading 'legacyPackages.x86_64-linux.hello' from flake 'A' to 'B'
 #     -> hello: <revA> -> <revB>
-# Older releases may omit the `flake` keyword, so it is optional here.
+# Every release from 2.15 through 2.36 emits `from flake`, so the keyword
+# group stays optional only as defence against a future omission.
 _v2_upgrade_summary() {
   grep -oE "upgrading '[^']*' from (flake )?'[^']*' to '[^']*'" "$1" 2>/dev/null |
   sed -E "s/^upgrading '([^']*)' from (flake )?'([^']*)' to '([^']*)'$/\1 \3 \4/" |
