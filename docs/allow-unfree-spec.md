@@ -1,14 +1,15 @@
-# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 2
+# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 3
 
 Status: REV 1 NO-GO, 8 blockers (seniordev 2026-12-02, verdict:
-~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r1.txt). Rev 2
-closes B1–B8 and folds recommendations N1–N8; none of it changes the
-D1 ruling. Tracked as issue #17. D1 ruled by operator 2026-12-02:
-mechanism (a) — config knob drives `NIXPKGS_ALLOW_UNFREE=1` plus
-`--impure` at the instantiating call sites; no always-on override, no
-fail-only policy. D2–D4 remain open with recommendations. Depends on:
-#16 (silent set-e abort), which lands first. Line citations re-
-verified against bin/nixpm @ dev (9f23b2e) by author and reviewer.
+~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r1.txt); rev 2
+closed B1–B8 and folded recommendations N1–N8. Rev 3 records the
+operator's D2–D4 rulings (2026-12-02) — the decision set is complete.
+Tracked as issue #17. D1 ruled by operator 2026-12-02: mechanism (a)
+— config knob drives `NIXPKGS_ALLOW_UNFREE=1` plus `--impure` at the
+instantiating call sites; no always-on override, no fail-only policy.
+Depends on: #16 (silent set-e abort), which lands first. Line
+citations re-verified against bin/nixpm @ dev (9f23b2e) by author and
+reviewer.
 
 ## Context
 
@@ -230,22 +231,20 @@ permanently dead on boxes like this one. Caveat recorded: the knob is
 not scoped to unfree packages; it re-enables the user's whole nixpkgs
 config (Context 3).
 
-D2 — knob value grammar. OPEN. Recommendation now: accept
-`1|true|yes` case-insensitively, and warn once on any other non-empty
+D2 — knob value grammar. RULED (operator, 2026-12-02): accept
+`1|true|yes` case-insensitively; warn once on any other non-empty
 value ("NIXPM_ALLOW_UNFREE=<v> not recognised; treating as off").
 nix's own convention is `1` (check-meta compares `getEnv
 "NIXPKGS_ALLOW_UNFREE" == "1"`), so users copying nix docs into the
-config would otherwise get a silent no-op. R4's hint text follows this
-ruling. (Rev 1 recommended literal `true` only.)
+config would otherwise get a silent no-op. R4's hint text matches
+this ruling.
 
-D3 — excerpt window. OPEN. Recommendation: last `error:` block
-through EOF, cap 12 lines, truncation marker ABOVE the excerpt —
-the reason sits at line 19 of the live 40-line block, so head-cut
-windows hide it. (Rev 1's "17 lines from the error line" was wrong:
-the live block is 40 lines, the error at line 1 of that block, the
-reason at line 19.)
+D3 — excerpt window. RULED (operator, 2026-12-02): tail-anchored per
+R3 — last `error:` block through EOF, cap 12 lines, truncation
+marker ABOVE the excerpt; the reason sits at line 19 of the live
+40-line block, so head-cut windows hide it.
 
-D4 — R4 hint. OPEN. Recommendation: keep — this is precisely the
-failure users cannot self-diagnose, and the match is one `grep -F`.
-Alternative: omit and let R3's excerpt carry nix's own a/b/c guidance
-(which names env vars nixpm hides, not the knob).
+D4 — R4 hint. RULED (operator, 2026-12-02): keep. This is precisely
+the failure users cannot self-diagnose: nix's own advice in that
+error names env vars nixpm hides, not the knob, and the match is one
+`grep -F`.
