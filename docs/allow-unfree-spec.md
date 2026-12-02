@@ -1,15 +1,18 @@
-# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 3
+# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 4
 
 Status: REV 1 NO-GO, 8 blockers (seniordev 2026-12-02, verdict:
 ~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r1.txt); rev 2
-closed B1–B8 and folded recommendations N1–N8. Rev 3 records the
-operator's D2–D4 rulings (2026-12-02) — the decision set is complete.
-Tracked as issue #17. D1 ruled by operator 2026-12-02: mechanism (a)
-— config knob drives `NIXPKGS_ALLOW_UNFREE=1` plus `--impure` at the
-instantiating call sites; no always-on override, no fail-only policy.
-Depends on: #16 (silent set-e abort), which lands first. Line
-citations re-verified against bin/nixpm @ dev (9f23b2e) by author and
-reviewer.
+closed B1–B8. REV 2/3 NO-GO round 2 (verdict:
+~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r2.txt): B2
+reopened — the 12-line cap, sliced from the block's tail, deleted
+the reason — and B9 new — D2's warn-once had no home (warn() is
+undefined when config loads). Rev 4 closes B2 + B9 and folds nits
+C1–C5; the reviewer commits to sign off in round 3 on those alone.
+Tracked as issue #17. D1–D4 ruled by the operator (2026-12-02);
+D3's window mechanics amended per round 2, ruled policy unchanged
+(see D3). Depends on: #16 (silent set-e abort), which lands first.
+Line citations re-verified against bin/nixpm @ dev (9f23b2e) by
+author and reviewer.
 
 ## Context
 
@@ -57,7 +60,9 @@ reviewer.
    `_upgrade_v2` `--all` (line 858) and per-key (line 876). All other
    `_nix_x` uses were audited (search 335/983, path-info 450, profile
    list 534, registry 649/663/664, remove 762, flake update 1100,
-   meta eval 1274) and force nothing.
+   meta eval 1274, plus the v1-only channel fallback at 1279
+   (`eval --impure --expr`, meta only, frozen code — outside this
+   knob's v2 scope)) and force nothing among the v2 uses.
 
 3. What `--impure` does and does not loosen. The nixpkgs SOURCE
    stays pinned: pure and impure `nix eval nixpkgs#lib.version` both
@@ -97,7 +102,8 @@ Current: config defaults at 47–53 (`: "${NIXPM_...:=default}"`; 44/46
 use the `:-` read form), sourced from `~/.config/nixpm/config`
 (41–42). No unfree setting.
 Change: `: "${NIXPM_ALLOW_UNFREE:=false}"` in that block; a line in
-the README config example (heading 174, fence 178–197); and
+the README config example (heading 174, fence 178–197) naming the
+accepted values (`true|1|yes`, per D2); and
 `cmd_help`'s Configuration block (1538–1546), which lists every other
 knob — omitting it there ships a knob `nixpm help` hides.
 Acceptance: unset → nix argv and environment byte-identical to today
@@ -114,17 +120,29 @@ Change: one helper next to `_nix_x` (176–179), e.g.
       if [[ "${NIXPM_ALLOW_UNFREE,,}" =~ ^(1|true|yes)$ ]]; then
         NIXPKGS_ALLOW_UNFREE=1 _nix_x "$@" --impure
       else
+        if [[ -n "${NIXPM_ALLOW_UNFREE:-}" \
+              && -z "${_NIXPM_UNFREE_WARNED:-}" ]]; then
+          warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
+          _NIXPM_UNFREE_WARNED=1
+        fi
         _nix_x "$@"
       fi
     }
 
-Two hard mechanics, both verified on this box:
+Three hard mechanics, all verified on this box:
 * `--impure` is a SUBCOMMAND flag in nix 2.36 — appended as the last
   argv token, never among the leading `--extra-experimental-features`
   flags, where nix dies with `unrecognised flag '--impure'`.
 * The env var is set as a per-command prefix only. A global export
   would silently make every other nix call impure, voiding R5 and
   making the shim's per-invocation assertion meaningless.
+* D2's warn-once lives INSIDE this helper (B9): `warn()` is defined
+  at bin/nixpm:70 — after the config block — so warning at config
+  load calls an undefined function and dies under `set -e`. The
+  `_NIXPM_UNFREE_WARNED` guard keeps the per-element loops
+  (`_install_v2` :731, `_upgrade_v2` :861) to one warning per
+  process, and the helper definition is already an allowed-diff
+  region (R5), so warn costs no extra surface.
 
 Switch exactly four call lines in three functions: 710, 741, 858,
 876. Do NOT switch the registry pin (649/664; line 684 is a comment)
@@ -135,50 +153,66 @@ fifth site — pin that assumption in a comment at the helper.
 Acceptance: per-site knob-off fixture asserting the exact full logged
 line (`grep -qx`, see Testing) and knob-on fixture asserting
 `--impure` present and the shim-visible env value `1`; flipping the
-helper predicate (mutation guard) fails at least one fixture per site.
+helper predicate (mutation guard) fails at least one fixture per
+site. Grammar fixtures: `NIXPM_ALLOW_UNFREE=tru` → exactly one warn
+line naming the bad value, knob off; `=YES` → knob on, zero warn
+lines; unset/empty → off, zero warn lines.
 
 R3 — upgrade failures print nix's reason (upgrade paths only).
 Current: `_upgrade_run_v2` discards the captured stderr (695–697).
 Change: when the captured nix call exits non-zero, print an anchored
-excerpt to stderr, two-space indented: take the LAST block of the
+excerpt to stderr, two-space indented: select the LAST block of the
 captured stderr starting at the last line matching
-`^[[:space:]]*error:` through EOF, capped at the last 12 lines, with
-a leading marker line `  ... N earlier lines omitted ...` when the
-block was longer, and leading blank lines stripped. Remove the temp
-file after the excerpt, never before. The anchor sits at the END
-because nix puts the reason last and the noise first: the live unfree
-block is 40 lines (reason at line 19), and nix 2.36's `unpacking ...
-into the Git cache` chatter — present even on successful runs — sits
-at line 1; a head excerpt would ship the art and hide the reason.
+`^[[:space:]]*error:`, and print its FIRST 12 non-blank lines; when
+the block is longer, a trailing marker line `  ... N later lines
+omitted ...` follows the excerpt. Remove the temp file after the
+excerpt, never before. Both anchors were pinned by the round-2
+probe: the live failing run's whole stderr is 40 raw / 32 non-blank
+lines, nix 2.36's `unpacking ... into the Git cache` chatter —
+present even on successful runs — sits at line 1, and the last
+`error:` line (raw 19) IS the reason line itself ("because it has an
+unfree license"). The anchored block spans raw 19–40: 22 raw / 17
+non-blank. So the anchor is the file's END (a head excerpt would
+ship the art and hide the reason), and the cap slices from the
+block's HEAD — a tail-12 window starts at raw ~29 and contains zero
+copies of the reason. What gets cut is nix's b/c override
+boilerplate, which R4's hint replaces.
 Callers' own warns stay; `nix profile dry run failed (exit N)` is
 already on dev (added by 9f23b2e) — this gives it a body.
-Acceptance: shim exits 1 with a multi-line error block (needs the
-Testing prerequisite on shim ordering) → excerpt appears verbatim,
-contains the `error:` reason line, marker appears when the block was
-over the cap; success path emits zero new lines; the temp file is
-removed on every branch (mutate: drop the excerpt → fixture fails).
+Acceptance: shim exits 1 with an error block LONGER than the cap
+whose first non-blank line is the reason (needs the Testing
+prerequisite on shim ordering) → excerpt appears verbatim, the
+reason line survives the cap, marker appears below the cut; a block
+that fits under the cap prints no marker; success path emits zero
+new lines; the temp file is removed on every branch (mutate: drop
+the excerpt → fixture fails).
 
 R4 — the unfree case names the knob (upgrade paths only).
 Current: nothing connects the failure to a fix.
 Change: when the captured stderr contains the fixed string
 `has an unfree license` (live text continues ` (‘unfree’)` with
 typographic quotes — keep the marker quote-free and do not "fix" the
-transcript), additionally print, following D2's accepted grammar:
+transcript), additionally print, following D2's accepted grammar,
+with the config path kept as the same literal that `source
+"$NIXPM_CONFIG"` (42) uses:
 `To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in
 ~/.config/nixpm/config — see README.` Install already shows nix's own
 reason live but gets no knob hint (no capture to grep without
-regressing build progress — decided, per Context 5).
+regressing build progress — decided, per Context 6).
 Acceptance: fixture whose shim stderr contains the marker → hint
 printed; a fixture with a different failure (e.g. `not-found`) → no
 hint; match is `grep -F`.
 
 R5 — nothing else moves.
-Allowed diff: the config block, the helper definition, the four call
-lines, `_upgrade_run_v2`'s failure path, the README example block,
-`cmd_help`'s Configuration block, and tests. Zero-v1-call and
-zero-nix assertions for list/apps stay green (the `v1calls` and
-zero-nix greps at tests/run.sh 312/317/324/338/345/371 — note there
-is no `which` verb; rev 1 named one).
+Allowed diff: the config block, the helper definition (B9's warn
+included), the four call lines, `_upgrade_run_v2`'s failure path,
+the README example block and its accepted-values note, `cmd_help`'s
+Configuration block, and tests. Zero-v1-call and zero-nix
+assertions stay green: the `v1calls` and zero-nix greps at
+tests/run.sh 312/317/324/338/345/371 cover list/install/remove/
+update plus the schema-v3 block at 391/396; the apps tests at
+285–301 run on a shim PATH without `v1calls` (rev 1's "list/apps"
+label and its `which` verb were both wrong).
 
 ## Testing prerequisites (suite mechanics this spec depends on)
 
@@ -187,7 +221,12 @@ capable, but three changes are required first:
 
 1. Shim logs the env, not just argv: the shim logs only `nix $*`
    (tests/run.sh:43), making R2's env half untestable. Add a
-   companion log line, e.g. `env NIXPKGS_ALLOW_UNFREE=${NIXPKGS_ALLOW_UNFREE-<unset>}`.
+   companion log line inside the shim, e.g.
+   `env NIXPKGS_ALLOW_UNFREE=\${NIXPKGS_ALLOW_UNFREE-<unset>}` —
+   escaped exactly like the surrounding runtime vars (:45–48): the
+   shim is written by an UNQUOTED heredoc, so an unescaped `${...}`
+   expands at shim-creation time, the line becomes a constant, and
+   every env assertion passes vacuously.
 2. Shim FAIL ordering: the upgrade FAIL branch exits BEFORE echoing
    the multi-line fixture (:51–54), so R3/R4's "exits 1 with an error
    block" fixtures are inexpressible. Flip the ordering or add a
@@ -214,9 +253,13 @@ touch `_upgrade_run_v2` or `_install_v2`. Branching after it avoids
 conflicts on all three shared hunks.
 
 Live smoke (this box, after implementation): with the knob on,
-`./bin/nixpm update` under a pty (`script -qec`) → rc 0 and a
-non-empty upgrade summary; with the knob off → the R3 excerpt plus
-the R4 hint, rc 1. Assert exit code and summary presence, not the
+`printf 'y
+' | script -qec './bin/nixpm update' /dev/null` → rc 0
+and a non-empty upgrade summary — `_offer_update_preview` (1126–
+1133) reads `y`/`N` from stdin and a bare pty gets EOF and takes
+the default "no", so feed stdin through the pty and assert
+`script`'s exit code. With the knob off → the R3 excerpt (reason
+first) plus the R4 hint, rc 1. Assert exit code and summary presence, not the
 `tk` row — as of 2026-12-02 tk is the only pending upgrade left and
 the assertion will age out. Note `nixpm update` on v2 re-pins the
 registry first (649), so it is not strictly a read-only probe.
@@ -233,16 +276,23 @@ config (Context 3).
 
 D2 — knob value grammar. RULED (operator, 2026-12-02): accept
 `1|true|yes` case-insensitively; warn once on any other non-empty
-value ("NIXPM_ALLOW_UNFREE=<v> not recognised; treating as off").
+value ("NIXPM_ALLOW_UNFREE=<v> not recognised; treating as off") —
+the warning lives in the helper's guarded else, its only safe home
+(B9: `warn()` is defined at :70, after config load).
 nix's own convention is `1` (check-meta compares `getEnv
 "NIXPKGS_ALLOW_UNFREE" == "1"`), so users copying nix docs into the
 config would otherwise get a silent no-op. R4's hint text matches
 this ruling.
 
-D3 — excerpt window. RULED (operator, 2026-12-02): tail-anchored per
-R3 — last `error:` block through EOF, cap 12 lines, truncation
-marker ABOVE the excerpt; the reason sits at line 19 of the live
-40-line block, so head-cut windows hide it.
+D3 — excerpt window. RULED (operator, 2026-12-02): anchor on the
+LAST `error:` line (not the head of the file), cap 12 lines, the
+reason must be inside the window. Round-2 mechanics amendment
+(reviewer recommendation; ruled policy unchanged): the reason IS the
+anchor line — raw 19 of the 40-line file, block spans raw 19–40, 17
+non-blank lines — so the cap slices from the block's HEAD and the
+truncation marker goes BELOW the cut. A tail-sliced window
+mechanically cannot contain the reason: tail-cap + marker-above +
+reason-shown is unsatisfiable on the live block.
 
 D4 — R4 hint. RULED (operator, 2026-12-02): keep. This is precisely
 the failure users cannot self-diagnose: nix's own advice in that
