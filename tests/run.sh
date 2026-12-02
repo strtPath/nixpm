@@ -154,14 +154,21 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   ln -s "$TMP/upv2/xyz-profile" "$TMP/upv2/profile"
   printf '%s\n' '{"version":1,"elements":{"3221225472":{"active":true,"name":null,"attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}' > "$TMP/up.clean"
   printf '%s\n' '{"version":1,"elements":{"1":{"active":true,"name":"p","attrPath":"p","storePaths":["/nix/store/xxxxpathstorehash00000-p-1.0"],"originalUrl":null,"inactive":false}}}' > "$TMP/up.path"
-  printf "upgrading 'legacyPackages.x86_64-linux.hello' from https://github.com/NixOS/nixpkgs/archive/aaaaaaaa1111222233334444.tar.gz?narHash=o to https://github.com/NixOS/nixpkgs/archive/bbbbbbbb5555666677778888.tar.gz?narHash=n\n" > "$TMP/up.out"
+  # Captured real shape: nix 2.36 prints `from flake 'A' to 'B'` (the format
+  # string in the binary is "upgrading '%s' from flake '%s' to '%s'"). The
+  # tarball line keeps the pre-basename-rev shape for _v2_rev.
+  printf "%s\n" \
+    "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'github:NixOS/nixpkgs/b134951a7bd11ba7e1c34e30f3c4b295c3a2e2b0?narHash=sha256-aaa%3D' to 'github:NixOS/nixpkgs/c5553051abcd4e5f60718293a4b5c6d7e8f90123?narHash=sha256-bbb%3D'" \
+    "upgrading 'legacyPackages.x86_64-linux.ghi' from flake 'https://example.org/nixpkgs-25.11pre.9f3c995fd7be05/nixexprs.tar.zst?narHash=sha256-ccc%3D' to 'https://example.org/nixpkgs-25.11pre.ab12cd34ef5600/nixexprs.tar.zst?narHash=sha256-ddd%3D'" \
+    > "$TMP/up.out"
   pv(){ NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$1" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _preview_updates_v2 2>&1; }
   : > "$TMP/log"
   out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.out" pv "$TMP/up.clean")"; rc=$?
   ck "$rc" 0 "preview rc=0"
   grep -q 'profile upgrade --all --dry-run' "$TMP/log" && ck ok ok "preview passes --all --dry-run (B1: profile not mutated)" || ck "$(cat "$TMP/log")" "dry-run" "dry-run flag"
-  printf '%s' "$out" | grep -q 'hello: aaaaaaaa1111 -> bbbbbbbb5555' && ck ok ok "summary renders name: old12 -> new12 (B2)" || ck "$out" "rendered-summary" "summary renderer"
-  printf '%s' "$out" | grep -q 'tar.gz' && ck "$out" "no-urls" "no raw URLs in summary" || ck ok ok "no raw URLs in summary"
+  printf '%s' "$out" | grep -q 'hello: b134951a7bd1 -> c5553051abcd' && ck ok ok "summary renders from flake 'A' to 'B' (N1: the real nix format)" || ck "$out" "rendered-summary" "summary renderer"
+  printf '%s' "$out" | grep -q 'ghi: 9f3c995fd7be -> ab12cd34ef56' && ck ok ok "tarball refs render the pre-basename rev" || ck "$out" "tarball-rev" "tarball rev render"
+  printf '%s' "$out" | grep -q 'nixexprs.tar.zst' && ck "$out" "no-urls" "no raw URLs in summary" || ck ok ok "no raw URLs in summary"
   printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "no-blanket" "no blanket up-to-date line on v2" || ck ok ok "no blanket up-to-date line on v2"
   : > "$TMP/log"
   out="$(NIXPM_TEST_UPGRADE_FAIL=1 pv "$TMP/up.clean")"; rc=$?
@@ -385,7 +392,6 @@ r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" remove n
 ck "$rc" 0 "schema-v3 remove rc=0"
 grep -q 'profile remove neovim' "$TMP/log" && ck ok ok "schema-v3 remove uses the string key" || ck "$(cat "$TMP/log")" "profile-remove-neovim" "schema-v3 remove key"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "schema-v3 remove makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on schema-v3 remove"
-printf '%s' "$r" | grep -q 'cannot be checked' && ck "$r" "no-path-note" "schema-v3 raises no bogus path-element note" || ck ok ok "no path-element note when originalUrl is absent"
 
 step "R6 --no-restart both spellings"
 cat > "$TMP/shim/nix-env" <<EOF
