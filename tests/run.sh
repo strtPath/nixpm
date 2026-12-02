@@ -32,6 +32,9 @@ for t in cat date stat mktemp awk sed grep sort tr head tail sleep find \
   ln -s "$(command -v "$t")" "$TMP/corebin/$t"
 done
 NONIXPATH="$TMP/corebin"
+# same farm minus jq: v2 must die with the spec message, not raw jq noise.
+NOJQPATH="$TMP/nojq"; mkdir -p "$NOJQPATH"
+for f in "$TMP/corebin"/*; do [[ "${f##*/}" == jq ]] || ln -s "$f" "$NOJQPATH/${f##*/}"; done
 
 # shims that log their invocations
 mkdir -p "$TMP/shim"; : > "$TMP/log"
@@ -45,6 +48,11 @@ if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM
   exit 1
 fi
 if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm -f "\$NIXPM_TEST_PIN_FAIL"; fi
+if [[ "\$*" == *"profile upgrade"* ]]; then
+  if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL:-}" ]]; then echo "error: upgrade dry run exploded" >&2; exit "\$NIXPM_TEST_UPGRADE_FAIL"; fi
+  if [[ -n "\${NIXPM_TEST_UPGRADE_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_OUT" >&2; fi
+  exit 0
+fi
 for a in "\$@"; do [[ "\$a" == "search" ]] && { printf '* libc\n  The aXb C library\n'; exit 0; }; done
 exit 0
 EOF
@@ -140,14 +148,37 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   : > "$TMP/log"
   NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH _detect_backend >/dev/null
   grep -qx 'nix --version' "$TMP/log" && ck ok ok "unknown shape probes plain nix --version (non-vacuous, no _nix_x flags)" || ck "$(cat "$TMP/log")" "nix --version" "probe line exact"
+
+  step "R4 _preview_updates_v2: dry-run, renderer, failure, path block"
+  mkdir -p "$TMP/upv2" "$TMP/upv2/xyz-profile"
+  ln -s "$TMP/upv2/xyz-profile" "$TMP/upv2/profile"
+  printf '%s\n' '{"version":1,"elements":{"3221225472":{"active":true,"name":null,"attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}' > "$TMP/up.clean"
+  printf '%s\n' '{"version":1,"elements":{"1":{"active":true,"name":"p","attrPath":"p","storePaths":["/nix/store/xxxxpathstorehash00000-p-1.0"],"originalUrl":null,"inactive":false}}}' > "$TMP/up.path"
+  printf "upgrading 'legacyPackages.x86_64-linux.hello' from https://github.com/NixOS/nixpkgs/archive/aaaaaaaa1111222233334444.tar.gz?narHash=o to https://github.com/NixOS/nixpkgs/archive/bbbbbbbb5555666677778888.tar.gz?narHash=n\n" > "$TMP/up.out"
+  pv(){ NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$1" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _preview_updates_v2 2>&1; }
+  : > "$TMP/log"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.out" pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 0 "preview rc=0"
+  grep -q 'profile upgrade --all --dry-run' "$TMP/log" && ck ok ok "preview passes --all --dry-run (B1: profile not mutated)" || ck "$(cat "$TMP/log")" "dry-run" "dry-run flag"
+  printf '%s' "$out" | grep -q 'hello: aaaaaaaa1111 -> bbbbbbbb5555' && ck ok ok "summary renders name: old12 -> new12 (B2)" || ck "$out" "rendered-summary" "summary renderer"
+  printf '%s' "$out" | grep -q 'tar.gz' && ck "$out" "no-urls" "no raw URLs in summary" || ck ok ok "no raw URLs in summary"
+  printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "no-blanket" "no blanket up-to-date line on v2" || ck ok ok "no blanket up-to-date line on v2"
+  : > "$TMP/log"
+  out="$(NIXPM_TEST_UPGRADE_FAIL=1 pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 1 "failed dry run surfaces rc=1 (H2: no silent set -e abort)"
+  printf '%s' "$out" | grep -q 'dry run failed' && ck ok ok "dry-run failure is reported" || ck "$out" "warn" "dry-run failure warning"
+  out="$(pv "$TMP/up.path")"
+  printf '%s' "$out" | grep -q 'installed with nix-env and cannot be checked for upgrades' && ck ok ok "path-element block fires (B3-i, both surfaces)" || ck "$out" "path-note" "path-element block"
 ) 2>/dev/null
 
 # ---------- CLI units ----------
 run(){ PATH="$1" HOME="$H" "$BASH" "$NIXPM" "${@:2}" ; }
 
 step "CLI: R1/R2 no-nix preflight"
+srcver="$(sed -n 's/^readonly NIXPM_VERSION="\([^"]*\)"$/\1/p' "$NIXPM")"
+[[ -n "$srcver" ]] || { echo "  FAIL: cannot parse NIXPM_VERSION from bin/nixpm"; echo f >> "$TALLY"; }
 r="$(run "$NONIXPATH" --version 2>&1)"; rc=$?
-ck "$rc|$(printf '%s' "$r" | grep -cE 'nixpm [0-9]')" "0|1" "--version works with no nix (R1)"
+ck "$rc|$r" "0|nixpm $srcver" "--version works with no nix and prints the source version (R1)"
 r="$(run "$NONIXPATH" help 2>&1)"; rc=$?
 ck "$rc" 0 "help works with no nix (R1)"
 printf '%s' "$r" | grep -q '"info" refuse' && ck ok ok "help low-RAM note names info (#12 review)" || ck miss ok "help names info"
@@ -281,6 +312,12 @@ grep -q 'nix-env -iA' "$TMP/log" && ck called ok "install makes NO nix-env -iA c
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 install makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 install"
 
 : > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$TMP/shim:$NOJQPATH" list 2>&1)"; rc=$?
+ck "$rc" 1 "jq missing: v2 list exits 1 (M1: die not swallowed by the subshell)"
+printf '%s' "$r" | grep -q "nix profile install nixpkgs#jq" && ck ok ok "jq message names the fix verbatim" || ck "$r" "jq-msg" "jq message"
+printf '%s' "$r" | grep -q 'command not found' && ck "$r" "no-raw-jq-error" "no raw 'jq: command not found' leak" || ck ok ok "no raw jq error"
+
+: > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
 ck "$rc" 0 "v2 remove rc=0"
 grep -q 'profile remove 9223372036854775807' "$TMP/log" && ck ok ok "remove resolves name to element key" || ck "$(cat "$TMP/log")" "profile-remove-key" "remove by element key"
@@ -337,7 +374,8 @@ EOF
 r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" list 2>&1)"; rc=$?
 ck "$rc" 0 "schema-v3 list rc=0"
 printf '%s' "$r" | grep -q hello && printf '%s' "$r" | grep -q neovim && ck ok ok "schema-v3 names come from element keys" || ck "$r" "hello+neovim" "schema-v3 names"
-printf '%s' "$r" | grep -q '?' && ck "$r" "no-question-mark" "schema-v3 list never prints '?'" || ck ok ok "no '?' placeholder in schema-v3 list"
+printf '%s' "$r" | grep -q '/nix/store/' && ck "$r" "no-store-path-leak" "schema-v3 list keeps the store path out of the name column" || ck ok ok "schema-v3 list columns do not shift (no store path in the name column)"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "schema-v3 list makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on schema-v3 list"
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" remove neovim 2>&1)"; rc=$?
 ck "$rc" 0 "schema-v3 remove rc=0"

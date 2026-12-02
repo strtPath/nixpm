@@ -526,9 +526,17 @@ _require_valid_nixpkgs_ref() {
 
 _profile_list_json() {
   if ! command -v jq >/dev/null 2>&1; then
-    die "the v2 backend requires 'jq' to read 'nix profile list --json'"
+    die "the v2 (nix profile) backend requires 'jq' — install it yourself: nix profile install nixpkgs#jq"
   fi
   _nix_x profile list --json
+}
+
+# `die` inside the process substitutions below only kills the subshell, so a
+# jq-less box would print the error and carry on with an empty list (exit 0).
+# Every v2 verb checks up front, in the main shell, before any read.
+_require_jq() {
+  command -v jq >/dev/null 2>&1 && return 0
+  die "the v2 (nix profile) backend requires 'jq' — install it yourself: nix profile install nixpkgs#jq"
 }
 
 # Highest version-looking segment of a store path's basename, with the
@@ -554,14 +562,23 @@ _v2_rev() {
   local url="$1" hashless ver m
   hashless="${url%%\?*}"
   if [[ "$hashless" == */nixexprs.tar.* || "$hashless" == */source.tar.* ]]; then
-    ver="${hashless##*nixpkgs-}"
-    ver="${ver%%/*}"
-    m="$(printf '%s\n' "$ver" | grep -oE '[0-9a-f]{7,}' | awk 'length > m { m = length; x = $0 } END { print x }')"
-    printf '%s' "${m:-$ver}"
+    # R4: for tarball refs the rev is the last dotted part of the path
+    # segment before the basename (…/nixpkgs-<ver>.<rev>/nixexprs.tar.zst);
+    # the basename is never the rev. Fall back to the longest hex run when
+    # that part is not rev-shaped (bare channel URLs like …/nixpkgs-unstable/).
+    ver="${hashless%/*}"
+    ver="${ver##*/}"
+    ver="${ver##*nixpkgs-}"
+    m="${ver##*.}"
+    if [[ ! "$m" =~ ^[0-9a-f]{7,}$ ]]; then
+      m="$(printf '%s\n' "$ver" | grep -oE '[0-9a-f]{7,}' | awk 'length > m { m = length; x = $0 } END { print x }')"
+    fi
   else
-    local tail="${hashless##*/}"
-    printf '%s' "${tail%%\#*}"
+    # github: refs: the last path segment is the rev.
+    m="${hashless##*/}"
+    m="${m%%\#*}"
   fi
+  printf '%s' "${m:0:12}"
 }
 
 # Turn nix's stderr upgrade lines into the summary block:
@@ -600,7 +617,11 @@ _v2_path_element_count() {
 }
 
 _v2_path_element_note() {
-  info "$1 installed element(s) came from local paths, not from a flake; they cannot be checked for upgrades."
+  if [[ "$1" -eq 1 ]]; then
+    info "1 package was installed with nix-env and cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
+  else
+    info "$1 packages were installed with nix-env and cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -618,8 +639,10 @@ _update_index_v2() {
     rm -f "$pin_err"
     _mark_channel_updated
     return 0
+  else
+    # `rc=$?` outside the if reads 0 (an if with no branch taken succeeds).
+    rc=$?
   fi
-  rc=$?
   # A bare `nixpkgs` pin from an earlier run locks the indirect input,
   # and a locked tarball entry refuses to branch later. The stderr
   # marker string is verified against nix 2.31; clear the entry and
@@ -654,35 +677,45 @@ _update_index_v2() {
 _upgrade_run_v2() {
   local sumfile="$1"
   shift
-  local errfile rc
+  local errfile rc=0
   errfile="$(mktemp)" || die "Failed to create a temporary file."
-  "$@" 2>"$errfile" >/dev/null
-  rc=$?
+  # `|| rc=$?`: a bare call aborts under set -e at the assignment and skips
+  # the summary and the cleanup (review H2).
+  "$@" 2>"$errfile" >/dev/null || rc=$?
   grep -E "^upgrading " "$errfile" >> "$sumfile" || true
   rm -f "$errfile"
   return "$rc"
 }
 
 _preview_updates_v2() {
-  _full_eval_gate "the upgrade preview (re-fetches every flake-sourced entry)" search \
+  _full_eval_gate "the upgrade preview (re-fetches every flake-sourced entry)" upgrade \
       || { info "Skipped the update preview on low memory. Run 'nixpm upgrade' manually when ready."; return 0; }
-  local sumfile rc summary
+  _require_jq
+  local sumfile rc=0 summary npath
+  npath="$(_v2_path_element_count)"
   sumfile="$(mktemp)" || die "Failed to create a temporary file."
-  _upgrade_run_v2 "$sumfile" _nix_x profile upgrade --all
-  rc=$?
-  summary="$(<"$sumfile")"
+  # --dry-run is load-bearing (R4): without it the "preview" applies the
+  # upgrades and then tells the user to run nixpm upgrade.
+  _upgrade_run_v2 "$sumfile" _nix_x profile upgrade --all --dry-run || rc=$?
+  summary="$(_v2_upgrade_summary "$sumfile")"
   rm -f "$sumfile"
-  if [[ -z "$summary" ]]; then
-    info "Everything is up to date."
-    return "$rc"
+  if [[ "$rc" -ne 0 ]]; then
+    warn "nix profile dry run failed (exit $rc) — could not determine upgradeable packages."
+  elif [[ -n "$summary" ]]; then
+    ok "Updates available:"
+    printf '%s\n' "$summary" | sort -u | sed 's/^/  /'
+    info "Run 'nixpm upgrade' to apply."
   fi
-  ok "Updates available:"
-  printf '%s\n' "$summary" | sort -u | sed 's/^/  /'
-  info "Run 'nixpm upgrade' to apply."
+  # R4: path elements apply to both surfaces; the labelled block is the
+  # only signal that some installed elements were skipped.
+  if [[ "$npath" -gt 0 ]]; then
+    _v2_path_element_note "$npath"
+  fi
   return "$rc"
 }
 
 _install_v2() {
+  _require_jq
   local pkg json
   for pkg in "$@"; do
     json="$(_profile_list_json)" || return 1
@@ -690,7 +723,7 @@ _install_v2() {
         any((.elements // {})[];
             ((.attrPath // "") | endswith("." + $p)) and (.originalUrl == null))' \
         >/dev/null 2>&1; then
-      info "'${pkg}' is currently installed from a local path. 'nixpm install' adds a flake-sourced element alongside it; the path element stays (see the 'not added from a flake' upgrade warnings)."
+      info "'${pkg}' is currently installed from a local path; 'nixpm install' adds a flake-sourced element alongside it and the old element stays."
     fi
     out "Installing ${pkg}..."
     if ! _nix_x profile install "${NIXPM_NIXPKGS}#${pkg}"; then
@@ -700,6 +733,7 @@ _install_v2() {
 }
 
 _remove_v2() {
+  _require_jq
   local pkg keys nmatch key
   for pkg in "$@"; do
     keys="$(_v2_match_keys "$pkg")"
@@ -725,6 +759,7 @@ _remove_v2() {
 }
 
 _list_v2() {
+  _require_jq
   local key name base disp
   while IFS=$'\t' read -r key name base; do
     # Schema drift: old 'nix profile list --json' records name/attrPath and
@@ -732,6 +767,10 @@ _list_v2() {
     # carries only storePaths. Fall back to the key itself as the name.
     disp="$name"
     [[ -n "$disp" ]] || disp="$key"
+    if [[ -z "$base" ]]; then
+      printf '  %s\n' "$disp"
+      continue
+    fi
     if [[ "$key" =~ ^[0-9]+$ ]]; then
       printf '  %-4s %-28s %s\n' "$key" "$disp" "$(_basename_version "$base")"
     else
@@ -743,10 +782,12 @@ _list_v2() {
 }
 
 _lsderivs_v2() {
-  _profile_list_json | jq -r '(.elements // {})[] | .storePaths // [] | .[]'
+  _require_jq
+  _profile_list_json | jq -r '(.elements // {}) | to_entries[] | .key as $k | ((.value.storePaths // [])[]) | "\($k) \(.)"'
 }
 
 _apps_v2() {
+  _require_jq
   # storePaths is all a converted profile records — there is no environment
   # link to scan. Per-element output mirrors v1: bold name, indented desktop
   # basenames, capped at 5 like v1's find|head; a basename already listed
@@ -787,6 +828,7 @@ _apps_v2() {
 
 _upgrade_v2() {
   _require_valid_nixpkgs_ref
+  _require_jq
   if [[ $# -eq 0 ]]; then
     # v2 wording: v1's "(nix-env -u compares against the whole package
     # set)" would be a false description of the flake scan.
@@ -827,12 +869,11 @@ _upgrade_v2() {
       fi
     done
   fi
-  rm -f "$sumfile"
-
   if [[ -n "$summary" ]]; then
     ok "Upgrades applied:"
-    printf '%s\n' "$summary" | sort -u | sed 's/^/  /'
+    _v2_upgrade_summary "$sumfile" | sort -u | sed 's/^/  /'
   fi
+  rm -f "$sumfile"
   if [[ "$npath" -gt 0 ]]; then
     _v2_path_element_note "$npath"
   fi
