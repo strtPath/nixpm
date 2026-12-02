@@ -263,11 +263,14 @@ cat > "$TMP/plist" <<'EOF'
 {"version":1,"elements":{"9223372036854775807":{"active":true,"name":"hello","attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false},"3221225472":{"active":true,"name":null,"attrPath":"neovim","storePaths":["/nix/store/bbbaenevimstorehash0000-neovim-0.10.0-bin","/nix/store/ccccineovimstorehash000-neovim-0.10.0-man"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}
 EOF
 V2P="$TMP/shim:$NONIXPATH"
+# Card watch item: prove every v2 step is free of BOTH nix-env and
+# nix-channel calls, not only the one subcommand a specific assertion names.
+v1calls() { grep -qE 'nix-env|nix-channel' "$TMP/log"; }
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" list 2>&1)"; rc=$?
 ck "$rc" 0 "v2 list rc=0"
 printf '%s' "$r" | grep -q hello && printf '%s' "$r" | grep -q neovim && ck ok ok "v2 list shows both elements" || ck "$r" "hello+neovim" "v2 list content"
-grep -q 'nix-env' "$TMP/log" && ck "$(cat "$TMP/log")" "no-nix-env" "v2 list makes ZERO nix-env calls" || ck ok ok "v2 list never calls nix-env"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 list makes ZERO nix-env/nix-channel calls" || ck ok ok "v2 list never calls nix-env or nix-channel"
 grep -q 'profile list --json' "$TMP/log" && ck ok ok "v2 list reads nix profile list --json" || ck miss ok "profile list call logged"
 
 : > "$TMP/log"
@@ -275,19 +278,21 @@ r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install he
 ck "$rc" 0 "v2 install rc=0"
 grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "install -> nix profile install nixpkgs#hello" || ck "$(cat "$TMP/log")" "profile-install" "install call shape"
 grep -q 'nix-env -iA' "$TMP/log" && ck called ok "install makes NO nix-env -iA call" || ck ok ok "no nix-env -iA on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 install makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 install"
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
 ck "$rc" 0 "v2 remove rc=0"
 grep -q 'profile remove 9223372036854775807' "$TMP/log" && ck ok ok "remove resolves name to element key" || ck "$(cat "$TMP/log")" "profile-remove-key" "remove by element key"
 grep -q 'nix-env -e' "$TMP/log" && ck called ok "remove makes NO nix-env -e call" || ck ok ok "no nix-env -e on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 remove makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 remove"
 
 : > "$TMP/log"; touch "$H/.cache/nixpm" 2>/dev/null || mkdir -p "$H/.cache/nixpm"
 touch "$TMP/stamp"; sleep 1.1
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update 2>&1)"; rc=$?
 ck "$rc" 0 "v2 update rc=0"
 grep -q 'registry pin nixpkgs' "$TMP/log" && ck ok ok "update -> nix registry pin nixpkgs" || ck "$(cat "$TMP/log")" "pin" "update pin call"
-grep -q 'nix-channel' "$TMP/log" && ck "$(cat "$TMP/log")" "no-channel" "v2 update makes ZERO nix-channel calls" || ck ok ok "zero nix-channel on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 update makes ZERO nix-env/nix-channel calls" || ck ok ok "zero nix-env/nix-channel on v2 update"
 [[ "$H/.cache/nixpm/.last-update" -nt "$TMP/stamp" ]] && ck ok ok "marker mtime moved on v2 update" || ck missing ok "marker moved"
 
 printf 'locked\n' > "$TMP/pf"; : > "$TMP/log"
@@ -313,12 +318,13 @@ r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade he
 ck "$rc" 0 "v2 targeted upgrade rc=0"
 grep -q 'profile upgrade 9223372036854775807' "$TMP/log" && ck ok ok "upgrade by element key" || ck "$(cat "$TMP/log")" "profile-upgrade" "upgrade call shape"
 grep -q 'nix-env -u' "$TMP/log" && ck called ok "targeted upgrade makes NO nix-env -u call" || ck ok ok "no nix-env -u on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 upgrade makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 upgrade"
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" info nosuchpkg 2>&1)"; rc=$?
 ck "$rc" 1 "v2 info missing pkg rc=1"
 ck "$(grep -c 'eval' "$TMP/log")" 1 "v2 info tries EXACTLY ONE eval (channel fallback skipped)"
-grep -q 'nix-env' "$TMP/log" && ck called ok "v2 info makes NO nix-env last-resort call" || ck ok ok "no nix-env last resort on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 info makes ZERO nix-env/nix-channel calls" || ck ok ok "no nix-env last resort on v2"
 
 # Live-verified current schema: elements keyed by NAME with only
 # {active,priority,storePaths} — no name/attrPath/originalUrl fields.
@@ -336,6 +342,7 @@ printf '%s' "$r" | grep -q '?' && ck "$r" "no-question-mark" "schema-v3 list nev
 r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" remove neovim 2>&1)"; rc=$?
 ck "$rc" 0 "schema-v3 remove rc=0"
 grep -q 'profile remove neovim' "$TMP/log" && ck ok ok "schema-v3 remove uses the string key" || ck "$(cat "$TMP/log")" "profile-remove-neovim" "schema-v3 remove key"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "schema-v3 remove makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on schema-v3 remove"
 printf '%s' "$r" | grep -q 'cannot be checked' && ck "$r" "no-path-note" "schema-v3 raises no bogus path-element note" || ck ok ok "no path-element note when originalUrl is absent"
 
 step "R6 --no-restart both spellings"
