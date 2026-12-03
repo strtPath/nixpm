@@ -595,7 +595,11 @@ _v2_upgrade_summary() {
   sed -E "s/^upgrading '([^']*)' from (flake )?'([^']*)' to '([^']*)'$/\1 \3 \4/" |
   while IFS=' ' read -r input from to; do
     printf '%s: %s -> %s\n' "${input##*.}" "$(_v2_rev "$from")" "$(_v2_rev "$to")"
-  done
+  done || true
+  # `|| true` (issue #16): a no-match grep makes the pipeline exit 1 under
+  # set -euo pipefail, and callers take this through a command substitution —
+  # the empty-summary assignment then aborts the whole verb before the rc
+  # check. v1's _preview_updates carries the same lesson in a comment.
 }
 
 # Element keys matching a package name: exact key first, else attrPath
@@ -716,6 +720,12 @@ _preview_updates_v2() {
     ok "Updates available:"
     printf '%s\n' "$summary" | sort -u | sed 's/^/  /'
     info "Run 'nixpm upgrade' to apply."
+  elif [[ "$npath" -eq 0 ]]; then
+    # rc 0 with an empty summary is only an honest "up to date" when every
+    # element was flake-sourced, i.e. the dry run actually checked all of
+    # them (issue #16). With path elements the labelled block below stays
+    # the only signal (spec R4 suppression stands for that case).
+    ok "All installed packages are already up to date."
   fi
   # R4: path elements apply to both surfaces; the labelled block is the
   # only signal that some installed elements were skipped.
@@ -855,7 +865,13 @@ _upgrade_v2() {
 
   if [[ $# -eq 0 ]]; then
     out "Upgrading all installed packages..."
-    _upgrade_run_v2 "$sumfile" _nix_x profile upgrade --all || { rc=$?; rm -f "$sumfile"; return "$rc"; }
+    _upgrade_run_v2 "$sumfile" _nix_x profile upgrade --all || {
+      rc=$?
+      warn "nix profile upgrade failed (exit $rc) — no upgrades were confirmed."
+      rm -f "$sumfile"
+      [[ "$npath" -gt 0 ]] && _v2_path_element_note "$npath"
+      return "$rc"
+    }
     summary="$(<"$sumfile")"
   else
     for pkg in "$@"; do
@@ -873,7 +889,12 @@ _upgrade_v2() {
       fi
       key="$keys"
       out "Upgrading ${pkg}..."
-      _upgrade_run_v2 "$sumfile" _nix_x profile upgrade "$key" || { rc=$?; rm -f "$sumfile"; return "$rc"; }
+      _upgrade_run_v2 "$sumfile" _nix_x profile upgrade "$key" || {
+        rc=$?
+        warn "nix profile upgrade failed (exit $rc) for '${pkg}'."
+        rm -f "$sumfile"
+        return "$rc"
+      }
       piece="$(<"$sumfile")"
       if [[ -n "$piece" ]]; then
         [[ -n "$summary" ]] && summary+=$'\n'
@@ -884,6 +905,11 @@ _upgrade_v2() {
   if [[ -n "$summary" ]]; then
     ok "Upgrades applied:"
     _v2_upgrade_summary "$sumfile" | sort -u | sed 's/^/  /'
+  elif [[ $# -eq 0 && "$npath" -eq 0 ]]; then
+    # v1 parity (issue #16): a full run that found nothing to do must say so.
+    # Gated on npath == 0 because nix only checked flake-sourced elements;
+    # with path elements the labelled block below is the whole story.
+    ok "Everything is up to date."
   fi
   rm -f "$sumfile"
   if [[ "$npath" -gt 0 && $# -eq 0 ]]; then

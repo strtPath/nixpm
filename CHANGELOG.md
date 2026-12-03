@@ -19,6 +19,11 @@ keeps working on machines where `nix-env` and `nix-channel` are deprecated
   front on v2 with a message naming the fix.
 - `info` on v2 treats the flake registry as the only source of truth:
   no channel-import fallback, no `nix-env -qaA` last resort.
+- `upgrade`/`update` no longer die silently on v2 when the dry run finds
+  nothing to do (or fails): the summary renderer survives an empty
+  input, a failed nix call now warns with its exit code, and a full run
+  that found nothing says so — but only when every installed element is
+  flake-sourced, because nix skipped the rest (issue #16).
 
 ## v0.3.1
 
