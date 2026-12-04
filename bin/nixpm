@@ -804,7 +804,6 @@ _list_v2() {
   local json rows key disp base total idx_width name_width
   json="$(_profile_list_json)" || return $?
   total="$(printf '%s\n' "$json" | jq -r '(.elements // {}) | length')" || return 1
-  out "Installed Nix packages (${total}):"
   # One read, one payload: the count and the rows agree by construction.
   # Records are [element key, display name, store path]; sort by display
   # name with the element key only as the tiebreak.
@@ -812,6 +811,7 @@ _list_v2() {
     (.elements // {}) | to_entries[]
     | [.key, disp(.key), ((.value.storePaths // [])[0] // "")] | @tsv' \
     | LC_ALL=C sort -f -t$'\t' -k2,2 -k1,1)" || return 1
+  out "Installed Nix packages (${total}):"
 
   # Widths come from padded rows only: a row without a store path prints its
   # name bare and must not widen the columns of the rows that have one.
@@ -855,10 +855,10 @@ _apps_v2() {
   local -A seen=() ncount=()
   local name_width=0
   json="$(_profile_list_json)" || return $?
-  out "Apps:"
   rows="$(printf '%s\n' "$json" | jq -r "$_JQ_DISP"'
       (.elements // {}) | to_entries[]
       | [.key, disp(.key), ((.value.storePaths // []) | join(";"))] | @tsv')" || return 1
+  out "Apps:"
 
   while IFS=$'\t' read -r key disp path; do
     [[ -n "$key$disp$path" ]] || continue
@@ -873,6 +873,9 @@ _apps_v2() {
         [[ -n "${seen[$id]+x}" ]] && continue
         seen[$id]=1
         name="${id##*.}"
+        # An id ending in a dot has no last segment; an empty subscript in
+        # ncount[] is fatal to a non-interactive shell, so show the id.
+        [[ -n "$name" ]] || name="$id"
         recs+=("${name}"$'\t'"${id}"$'\t'"${disp}")
       done
     done

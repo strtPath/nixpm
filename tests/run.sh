@@ -668,6 +668,14 @@ r="$(v2a "$TMP/plist.apps2out")"
 printf '%s\n' "$r" | grep -qE '^  twoout +org\.example\.twoout$' \
   && ck ok ok "all storePaths of an element are still scanned (second one here)" || ck "$r" "two-outputs" "multi-storePath scan"
 
+mkdir -p "$TMP/appsemptyname/store/share/applications"
+: > "$TMP/appsemptyname/store/share/applications/foo..desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"oddid\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsemptyname/store\"]}}}" > "$TMP/plist.appsemptyname"
+r="$(v2a "$TMP/plist.appsemptyname")"; rc=$?
+ck "$rc" 0 "apps survives a desktop id whose last dot segment is empty (rc=0)"
+printf '%s\n' "$r" | grep -qxF '  foo.   foo.' \
+  && ck ok ok "empty last segment falls back to the id; the row still renders" || ck "$r" "empty-segment" "empty last segment row"
+
 mkdir -p "$TMP/appsmix/store/share/applications"
 : > "$TMP/appsmix/store/share/applications/com.github.OpenTabletDriver.desktop"
 : > "$TMP/appsmix/store/share/applications/it.mijorus.gearlever.desktop"

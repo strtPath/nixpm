@@ -428,9 +428,10 @@ against a fixture generation removes only that link.
   calls after the probe, or to backend subcommands only.
 - Version bump **0.4.0** (v2 backend + changed upgrade summary is a
   minor bump) + CHANGELOG entry. The suite parses `NIXPM_VERSION` out of
-  `bin/nixpm` and follows the bump without edits; `tests/run.sh`'s
-  `9223372036854775807` line is the cgroup "unlimited" sentinel, not a
-  version pin.
+  `bin/nixpm` and follows the bump without edits. The `9223372036854775807`
+  value in the suite is the cgroup "unlimited" memory sentinel; the same
+  number also appears as a numeric element key in the list fixtures. Neither
+  is a version pin.
 - CI-equivalent gate while greptile credits are out:
   `bash tests/run.sh` green offline + `shellcheck bin/nixpm
   tests/run.sh` + live v2 smokes on this box + senior GO.
