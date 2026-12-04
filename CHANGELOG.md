@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
 nixpm learned to read and write the modern `nix profile` backend, so it
 keeps working on machines where `nix-env` and `nix-channel` are deprecated
@@ -24,6 +24,12 @@ keeps working on machines where `nix-env` and `nix-channel` are deprecated
   input, a failed nix call now warns with its exit code, and a full run
   that found nothing says so — but only when every installed element is
   flake-sourced, because nix skipped the rest (issue #16).
+- `list` and `apps` print the name you know a package by
+  (`kdePackages.filelight`, `python313Packages.vllm`) instead of the raw
+  attribute path, sorted by that name with the columns measured against the
+  longest one. Elements that only have a numeric profile index show `?`, and
+  `apps` lists one line per launcher — no more 5-entry cap — naming the
+  owning package when two desktop ids share a short name (issue #18).
 
 ## v0.3.1
 

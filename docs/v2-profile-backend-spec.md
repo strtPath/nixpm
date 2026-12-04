@@ -272,6 +272,10 @@ not in implementation mood.
   `3.13`). Multi-output
   elements share the version across their outputs, so which path is
   picked does not change the displayed version.
+  Display note (issue #18): the row shows a display name derived from
+  `attrPath` (output-type prefix stripped, qualified parents kept), then
+  `name`, then the element key; numeric index keys render `?`. The element
+  key remains the identity used by remove/upgrade.
 - `list-derivations`: `storePaths` arrays.
 - `install`: `_nix_x profile install "${NIXPM_NIXPKGS}#${pkg}"`
   behind `_require_valid_nixpkgs_ref()`. Element keys/attrPaths are
@@ -393,8 +397,15 @@ sequence).
 
 `cmd_apps` enumeration under v2 comes from `storePaths` in
 `list --json` (text mode space-separates multi-output paths and is
-unparseable); the `.desktop` scan itself and restart-menu behavior
-unchanged. Acceptance: same app list as the v1 fixture, fed via JSON.
+unparseable); restart-menu behavior is unchanged. Acceptance: same app
+list as the v1 fixture, fed via JSON.
+
+Display note (issue #18): the v2 scan still visits every store path of an
+element, then dedupes by desktop id (first owner in payload order) and
+renders one line per app as `name  id`, sorted by name, with the owning
+package's display name appended when two ids share a short name. That
+supersedes "the `.desktop` scan itself ... unchanged" above for v2 only;
+the v1 scan keeps its 5-entry cap.
 
 ## R7 — generations / prune: verify, expected zero change
 
@@ -416,8 +427,10 @@ against a fixture generation removes only that link.
   assertion — the four F1 lines and every new one — is scoped to
   calls after the probe, or to backend subcommands only.
 - Version bump **0.4.0** (v2 backend + changed upgrade summary is a
-  minor bump) + CHANGELOG entry; tests/run.sh:118 hard-codes
-  "nixpm 0.3.1" — update in the same commit.
+  minor bump) + CHANGELOG entry. The suite parses `NIXPM_VERSION` out of
+  `bin/nixpm` and follows the bump without edits; `tests/run.sh`'s
+  `9223372036854775807` line is the cgroup "unlimited" sentinel, not a
+  version pin.
 - CI-equivalent gate while greptile credits are out:
   `bash tests/run.sh` green offline + `shellcheck bin/nixpm
   tests/run.sh` + live v2 smokes on this box + senior GO.
