@@ -41,6 +41,9 @@ mkdir -p "$TMP/shim"; : > "$TMP/log"
 cat > "$TMP/shim/nix" <<EOF
 #!/bin/bash
 echo "nix \$*" >> "$TMP/log"
+if [[ -n "\${NIXPM_TEST_PLIST_FAIL:-}" && "\$*" == *"profile list --json"* ]]; then
+  echo "error: simulated profile list failure" >&2; exit 1
+fi
 if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
 if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
 if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM_TEST_PIN_FAIL" ]]; then
@@ -437,8 +440,10 @@ ck "$rc" 1 "v2 info missing pkg rc=1"
 ck "$(grep -c 'eval' "$TMP/log")" 1 "v2 info tries EXACTLY ONE eval (channel fallback skipped)"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 info makes ZERO nix-env/nix-channel calls" || ck ok ok "no nix-env last resort on v2"
 
-# Live-verified current schema: elements keyed by NAME with only
-# {active,priority,storePaths} — no name/attrPath/originalUrl fields.
+# Path-install shape: elements keyed by NAME with only
+# {active,priority,storePaths} — no name/attrPath/originalUrl fields. This is
+# NOT the flake shape; issue #18's raw-attrPath display hid behind exactly
+# that mix-up.
 VP3="$TMP/v3prof"; mkdir -p "$VP3" "$TMP/v3store/xyz-profile"
 ln -s "$TMP/v3store/xyz-profile" "$VP3/profile"
 cat > "$TMP/plist3" <<'EOF'
@@ -455,6 +460,285 @@ r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" remove n
 ck "$rc" 0 "schema-v3 remove rc=0"
 grep -q 'profile remove neovim' "$TMP/log" && ck ok ok "schema-v3 remove uses the string key" || ck "$(cat "$TMP/log")" "profile-remove-neovim" "schema-v3 remove key"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "schema-v3 remove makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on schema-v3 remove"
+
+# ===== issue #18: v2 list/apps display (card rev 11) =====
+# The fixtures below deliberately pin DIFFERENT `nix profile list --json`
+# shapes: a flake element (key + attrPath, no name), a path install (key
+# only), numeric index keys, and a converted profile. The old suite pinned
+# one shape, which is how the raw-attrPath display survived green.
+v2l(){ NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$1" run "$V2P" list 2>&1; }
+v2a(){ NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$1" run "$V2P" apps 2>&1; }
+
+step "issue #18: v2 list — display name chain"
+cat > "$TMP/plist.flake" <<'EOF'
+{"version":3,"elements":{"filelight":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.kdePackages.filelight","originalUrl":"flake:nixpkgs","storePaths":["/nix/store/aaaafilelight-26.08.3"]},"hello":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.hello","originalUrl":"flake:nixpkgs","storePaths":["/nix/store/bbbbhello-2.12.1"]}}}
+EOF
+: > "$TMP/log"
+r="$(v2l "$TMP/plist.flake")"; rc=$?
+ck "$rc" 0 "flake-shape list rc=0"
+printf '%s\n' "$r" | grep -qE '^  kdePackages\.filelight +26\.08\.3$' \
+  && ck ok ok "qualified name column: kdePackages.filelight at its version" \
+  || ck "$r" "qualified" "qualified display name"
+printf '%s\n' "$r" | grep -q 'x86_64-linux' \
+  && ck "$r" "no-raw-attrpath" "raw attrPath leaked into the output" \
+  || ck ok ok "no x86_64-linux anywhere in the output"
+printf '%s\n' "$r" | grep -qE '^  hello +2\.12\.1$' \
+  && ck ok ok "plain attrPath tail renders as the name" || ck "$r" "hello" "hello row"
+ck "$(grep -c 'profile list --json' "$TMP/log")" 1 "list reads profile list --json exactly once"
+
+cat > "$TMP/plist.hashref" <<'EOF'
+{"version":3,"elements":{"hello":{"active":true,"priority":5,"attrPath":"nixpkgs#legacyPackages.x86_64-linux.hello","storePaths":["/nix/store/bbbbhello-2.12.1"]}}}
+EOF
+r="$(v2l "$TMP/plist.hashref")"
+printf '%s\n' "$r" | grep -qE '^  hello +2\.12\.1$' \
+  && ck ok ok "flake-ref attrPath: # prefix dropped, then the output prefix" \
+  || ck "$r" "hash-ref" "flake-ref branch"
+printf '%s\n' "$r" | grep -q 'nixpkgs#' \
+  && ck "$r" "no-flake-ref" "raw flake-ref prefix leaked" || ck ok ok "flake-ref prefix never displayed"
+
+cat > "$TMP/plist.prec" <<'EOF'
+{"version":3,"elements":{"orig":{"active":true,"priority":5,"name":"renamed","attrPath":"legacyPackages.x86_64-linux.original","storePaths":["/nix/store/ccccc-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.prec")"
+printf '%s\n' "$r" | grep -qE '^  original +1\.0$' \
+  && ck ok ok "attrPath beats a non-empty name field" || ck "$r" "original" "attrPath precedence"
+printf '%s\n' "$r" | grep -q 'renamed' \
+  && ck "$r" "no-name-wins" "name field shadowed attrPath" || ck ok ok "name field does not shadow attrPath"
+
+cat > "$TMP/plist.pathinst" <<'EOF'
+{"version":3,"elements":{"age":{"active":true,"priority":5,"storePaths":["/nix/store/aaaaage-1.2.1"]}}}
+EOF
+r="$(v2l "$TMP/plist.pathinst")"
+printf '%s\n' "$r" | grep -qE '^  age +1\.2\.1$' \
+  && ck ok ok "path install displays its element key (age)" || ck "$r" "age" "path-install display"
+
+cat > "$TMP/plist.emptyattr" <<'EOF'
+{"version":3,"elements":{"k1":{"active":true,"priority":5,"name":"namedfallback","attrPath":"","storePaths":["/nix/store/ddddf-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.emptyattr")"
+printf '%s\n' "$r" | grep -qE '^  namedfallback +1\.0$' \
+  && ck ok ok "empty attrPath string falls through to name" || ck "$r" "namedfallback" "empty-attrPath fallback"
+
+cat > "$TMP/plist.postempty" <<'EOF'
+{"version":3,"elements":{"postempty":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.","storePaths":["/nix/store/eeeeg-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.postempty")"
+printf '%s\n' "$r" | grep -qE '^  postempty +1\.0$' \
+  && ck ok ok "attrPath stripped to nothing falls through to the key" || ck "$r" "postempty" "post-transform-empty fallback"
+
+cat > "$TMP/plist.noprefix" <<'EOF'
+{"version":3,"elements":{"req":{"active":true,"priority":5,"attrPath":"python3Packages.requests","storePaths":["/nix/store/fffff-2.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.noprefix")"
+printf '%s\n' "$r" | grep -qE '^  python3Packages\.requests +2\.0$' \
+  && ck ok ok "non-prefixed attrPath displays whole (python3Packages.requests)" \
+  || ck "$r" "no-prefix" "non-prefixed attrPath"
+
+step "issue #18: v2 list — sort, padding, numeric index column"
+cat > "$TMP/plist.pad" <<'EOF'
+{"version":3,"elements":{"vllm":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.python313Packages.vllm","storePaths":["/nix/store/aaaavllm-0.32.0"]},"llama-cpp":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.llama-cpp","storePaths":["/nix/store/bbbllamacpp-5000"]},"gearlever":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.gearlever","storePaths":["/nix/store/cccgearlever-4.6.2"]},"filelight":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.kdePackages.filelight","storePaths":["/nix/store/ddddfilelight-26.08.3"]}}}
+EOF
+: > "$TMP/log"
+r="$(v2l "$TMP/plist.pad")"; rc=$?
+ck "$rc" 0 "padding fixture list rc=0"
+printf '%s\n' "$r" | awk '/^  / { if (substr($0,28,1) !~ /[0-9]/) bad=1 } END { exit bad }' \
+  && ck ok ok "version starts at column 28 (24-wide name field + one separator)" \
+  || ck "$r" "col28" "column-28 pin"
+printf '%s\n' "$r" | awk '/^  gearlever /{g=NR} /^  kdePackages\.filelight /{k=NR} /^  llama-cpp /{l=NR} /^  python313Packages\.vllm /{v=NR} END { exit !(g && k && l && v && g<k && k<l && l<v) }' \
+  && ck ok ok "sorted by display name despite payload order (gearlever < kdePackages.filelight < llama-cpp < ...vllm)" \
+  || ck "$r" "sorted" "display-name sort"
+ck "$(grep -c 'profile list --json' "$TMP/log")" 1 "padding run reads profile list --json exactly once"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Installed Nix packages')" 1 "v2 list header printed exactly once"
+
+cat > "$TMP/plist.empty.pad" <<'EOF'
+{"version":3,"elements":{"ghostwithlongname":{"active":true,"priority":5,"storePaths":[]},"hi":{"active":true,"priority":5,"storePaths":[]},"filelight":{"active":true,"priority":5,"storePaths":["/nix/store/aaaafilelight-26.08.3"]}}}
+EOF
+r="$(v2l "$TMP/plist.empty.pad")"
+printf '%s\n' "$r" | grep -qxF '  ghostwithlongname' \
+  && ck ok ok "empty storePath row prints the name bare (ghostwithlongname)" || ck "$r" "ghost" "unpadded long row"
+printf '%s\n' "$r" | grep -qxF '  hi' \
+  && ck ok ok "empty storePath row has no version field or trailing space" || ck "$r" "hi" "unpadded short row"
+printf '%s\n' "$r" | grep -qE '^  filelight {3}26\.08\.3$' \
+  && ck ok ok "unpadded rows are excluded from the padding width (filelight keeps 3 spaces)" \
+  || ck "$r" "width-exclusion" "padding width excludes empty-storePath rows"
+
+cat > "$TMP/plist-num" <<'EOF'
+{"version":1,"elements":{"9223372036854775807":{"active":true,"name":"hello2","storePaths":["/nix/store/aaaahello2-1.0","/nix/store/bbbbhello2-1.0-man"]},"3221225472":{"active":true,"name":"neovim","storePaths":["/nix/store/cccneovim-0.10.0"]},"777":{"active":true,"storePaths":["/nix/store/ddddd-9.9"]},"python313Packages.vllm":{"active":true,"attrPath":"legacyPackages.x86_64-linux.python313Packages.vllm","storePaths":["/nix/store/eeeevllm-0.32.0"]}}}
+EOF
+r="$(v2l "$TMP/plist-num")"; rc=$?
+ck "$rc" 0 "numeric-key fixture rc=0"
+printf '%s\n' "$r" | grep -qF 'Installed Nix packages (4):' \
+  && ck ok ok "header counts ELEMENTS (4), not storePaths (5)" || ck "$r" "count-4" "element count"
+printf '%s\n' "$r" | grep -qE '^  9223372036854775807 {2}hello2 +1\.0$' \
+  && ck ok ok "19-digit index keeps its own width: exactly two spaces before the name" \
+  || ck "$r" "index-width" "index width from numeric keys only"
+printf '%s\n' "$r" | awk '$1=="3221225472"{ok=($2=="neovim")} END { exit !ok }' \
+  && ck ok ok "numeric row carries key then display name" || ck "$r" "num-cols" "numeric columns"
+printf '%s\n' "$r" | awk '$1=="777"{ok=($2=="?")} END { exit !ok }' \
+  && ck ok ok "unnamed numeric element renders '?'" || ck "$r" "num-?" "numeric fallback"
+printf '%s\n' "$r" | awk '$1=="python313Packages.vllm"{ok=($2=="0.32.0")} END { exit !ok }' \
+  && ck ok ok "string-key row still shares the same pipeline" || ck "$r" "str-cols" "string row columns"
+printf '%s\n' "$r" | awk '/^  / && $1 ~ /^[0-9]+$/ { p=index($0,$NF); if (f=="") f=p; else if (p!=f) bad=1 } END { exit bad }' \
+  && ck ok ok "numeric-row version columns align with each other" || ck "$r" "num-align" "numeric alignment"
+
+cat > "$TMP/plist-small" <<'EOF'
+{"version":1,"elements":{"1":{"active":true,"name":"one","storePaths":["/nix/store/aaaone-1.0"]},"2":{"active":true,"name":"two","storePaths":["/nix/store/bbbtwo-2.0"]},"3":{"active":true,"name":"three","storePaths":["/nix/store/cccthree-3.0"]}}}
+EOF
+r="$(v2l "$TMP/plist-small")"
+printf '%s\n' "$r" | grep -qF 'Installed Nix packages (3):' \
+  && ck ok ok "small-index fixture header (3):" || ck "$r" "count-3" "small-index count"
+printf '%s\n' "$r" | grep -qE '^  1 {5}[^ ]' \
+  && ck ok ok "index field floors at 4 wide (five spaces after '1')" || ck "$r" "index-floor" "4-wide index floor"
+
+cat > "$TMP/plist.mixedcase" <<'EOF'
+{"version":3,"elements":{"OpenTabletDriver":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.OpenTabletDriver","storePaths":["/nix/store/aaaotd-0.6.8.1"]},"ninja":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.ninja","storePaths":["/nix/store/bbbninja-1.13.1"]},"fopen":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.fopen","storePaths":["/nix/store/cccfopen-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.mixedcase")"
+printf '%s\n' "$r" | awk '/^  OpenTabletDriver /{o=NR} /^  ninja /{n=NR} END { exit !(o && n && n<o) }' \
+  && ck ok ok "list sort is case-insensitive: OpenTabletDriver after ninja despite payload order" \
+  || ck "$r" "list-case-sort" "list mixed-case sort"
+printf '%s\n' "$r" | awk '/^  /{if (!first) first=$1} END { exit !(first=="fopen") }' \
+  && ck ok ok "payload-first OpenTabletDriver is not the first rendered row" \
+  || ck "$r" "not-first" "payload order leaked into the list"
+
+step "issue #18: v2 apps — rows, suffixes, dedupe, sort"
+mkdir -p "$TMP/apps1"
+mkdir -p "$TMP/apps1/store-filelight/share/applications"
+: > "$TMP/apps1/store-filelight/share/applications/org.kde.filelight.desktop"
+: > "$TMP/apps1/store-filelight/share/applications/it.mijorus.gearlever.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"kdesuite\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/apps1/store-filelight\"]}}}" > "$TMP/plist.apps1"
+: > "$TMP/log"
+r="$(v2a "$TMP/plist.apps1")"; rc=$?
+ck "$rc" 0 "apps exact-rows rc=0"
+printf '%s\n' "$r" | grep -qxF '  filelight   org.kde.filelight' \
+  && ck ok ok "exact apps row, id column derived from the payload max" || ck "$r" "apps-row-1" "apps exact row"
+printf '%s\n' "$r" | grep -qxF '  gearlever   it.mijorus.gearlever' \
+  && ck ok ok "second exact apps row" || ck "$r" "apps-row-2" "apps second row"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Apps:')" 1 "v2 apps header printed exactly once"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Installed packages with')" 0 "v1 apps header never leaks on v2"
+ck "$(grep -c 'profile list --json' "$TMP/log")" 1 "apps reads profile list --json exactly once"
+
+mkdir -p "$TMP/apps6/store/share/applications"
+for i in one two three four five six; do : > "$TMP/apps6/store/share/applications/org.example.$i.desktop"; done
+printf '%s\n' "{\"version\":3,\"elements\":{\"sixpkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/apps6/store\"]}}}" > "$TMP/plist.apps6"
+r="$(v2a "$TMP/plist.apps6")"
+ck "$(printf '%s\n' "$r" | grep -c '^  ')" 6 "one line per app: the 5-entry cap is gone"
+
+mkdir -p "$TMP/appsnull/store-a/share/applications" "$TMP/appsnull/store-b/share/applications"
+: > "$TMP/appsnull/store-a/share/applications/com.foo.bar.desktop"
+: > "$TMP/appsnull/store-b/share/applications/net.baz.bar.desktop"
+printf '%s\n' "{\"version\":1,\"elements\":{\"com.foo.bar\":{\"active\":true,\"name\":null,\"attrPath\":null,\"storePaths\":[\"$TMP/appsnull/store-a\"]},\"12345\":{\"active\":true,\"storePaths\":[\"$TMP/appsnull/store-b\"]}}}" > "$TMP/plist.appsnull"
+r="$(v2a "$TMP/plist.appsnull")"
+printf '%s\n' "$r" | grep -qE '^  bar +net\.baz\.bar \(\?\)$' \
+  && ck ok ok "numeric-key owner with no name renders the (?) suffix" || ck "$r" "apps-?" "apps (?) suffix"
+printf '%s\n' "$r" | grep -qE '^  bar +com\.foo\.bar \(com\.foo\.bar\)$' \
+  && ck ok ok "string-key owner with no name renders its key in the suffix" || ck "$r" "apps-key-suffix" "apps key suffix"
+
+mkdir -p "$TMP/appsq/store-a/share/applications" "$TMP/appsq/store-b/share/applications"
+: > "$TMP/appsq/store-a/share/applications/org.kde.kdePackages.qttools.desktop"
+: > "$TMP/appsq/store-b/share/applications/org.kde.qttools.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"qttoolspkg\":{\"active\":true,\"priority\":5,\"attrPath\":\"legacyPackages.x86_64-linux.kdePackages.qttools\",\"storePaths\":[\"$TMP/appsq/store-a\"]},\"qttools2\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsq/store-b\"]}}}" > "$TMP/plist.appsq"
+r="$(v2a "$TMP/plist.appsq")"
+printf '%s\n' "$r" | grep -qE '\(kdePackages\.qttools\)$' \
+  && ck ok ok "attrPath owner suffix is the displayed package name" || ck "$r" "qttools-suffix" "attrPath suffix"
+printf '%s\n' "$r" | grep -qE '\(qttools2\)$' \
+  && ck ok ok "key-only owner suffix is its element key" || ck "$r" "qttools2-suffix" "key suffix"
+
+mkdir -p "$TMP/appsdup/zeta/share/applications" "$TMP/appsdup/alpha/share/applications" "$TMP/appsdup/other/share/applications"
+: > "$TMP/appsdup/zeta/share/applications/org.example.dup.desktop"
+: > "$TMP/appsdup/alpha/share/applications/org.example.dup.desktop"
+: > "$TMP/appsdup/other/share/applications/net.other.dup.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"zeta-pkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsdup/zeta\"]},\"alpha-pkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsdup/alpha\"]},\"com.other\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsdup/other\"]}}}" > "$TMP/plist.appsdup"
+r="$(v2a "$TMP/plist.appsdup")"
+ck "$(printf '%s\n' "$r" | grep -c '^  dup ')" 2 "identical desktop id deduped to one row (2 rows total)"
+printf '%s\n' "$r" | grep -qE '^  dup +org\.example\.dup \(zeta-pkg\)$' \
+  && ck ok ok "dedupe keeps the FIRST owner in payload order (zeta-pkg)" || ck "$r" "dedupe-owner" "dedupe owner"
+printf '%s\n' "$r" | grep -q '(alpha-pkg)' \
+  && ck "$r" "no-alpha" "alpha-pkg survived the id dedupe" || ck ok ok "dropped duplicate never names its owner"
+ck "$(printf '%s\n' "$r" | grep -c 'Skipping duplicate')" 0 "the old 'Skipping duplicate' info line is gone"
+printf '%s\n' "$r" | awk '/^  dup +net\.other\.dup /{n=NR} /^  dup +org\.example\.dup /{o=NR} END { exit !(n && o && n<o) }' \
+  && ck ok ok "apps rows sorted by name then id (net.other.dup before org.example.dup)" || ck "$r" "apps-sort" "apps row order"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Apps:')" 1 "v2 apps header printed exactly once (dedupe run)"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Installed packages with')" 0 "v1 apps header never leaks (dedupe run)"
+
+mkdir -p "$TMP/apps2out/empty" "$TMP/apps2out/store/share/applications"
+: > "$TMP/apps2out/store/share/applications/org.example.twoout.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"twooutpkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/apps2out/empty\",\"$TMP/apps2out/store\"]}}}" > "$TMP/plist.apps2out"
+r="$(v2a "$TMP/plist.apps2out")"
+printf '%s\n' "$r" | grep -qE '^  twoout +org\.example\.twoout$' \
+  && ck ok ok "all storePaths of an element are still scanned (second one here)" || ck "$r" "two-outputs" "multi-storePath scan"
+
+mkdir -p "$TMP/appsemptyname/store/share/applications"
+: > "$TMP/appsemptyname/store/share/applications/foo..desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"oddid\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsemptyname/store\"]}}}" > "$TMP/plist.appsemptyname"
+r="$(v2a "$TMP/plist.appsemptyname")"; rc=$?
+ck "$rc" 0 "apps survives a desktop id whose last dot segment is empty (rc=0)"
+printf '%s\n' "$r" | grep -qxF '  foo.   foo.' \
+  && ck ok ok "empty last segment falls back to the id; the row still renders" || ck "$r" "empty-segment" "empty last segment row"
+
+mkdir -p "$TMP/appsmix/store/share/applications"
+: > "$TMP/appsmix/store/share/applications/com.github.OpenTabletDriver.desktop"
+: > "$TMP/appsmix/store/share/applications/it.mijorus.gearlever.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"mixpkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsmix/store\"]}}}" > "$TMP/plist.appsmix"
+r="$(v2a "$TMP/plist.appsmix")"
+printf '%s\n' "$r" | awk '/^  OpenTabletDriver /{o=NR} /^  gearlever /{g=NR} END { exit !(o && g && g<o) }' \
+  && ck ok ok "apps sort is case-insensitive: gearlever before OpenTabletDriver" || ck "$r" "apps-case-sort" "apps mixed-case sort"
+
+step "issue #18: v2 list/apps — failed read and empty profile"
+printf '%s\n' '{"version":3,"elements":{}}' > "$TMP/plist.emptyprof"
+r="$(v2l "$TMP/plist.emptyprof")"; rc=$?
+ck "$rc" 0 "successful empty profile: list rc=0"
+printf '%s\n' "$r" | grep -qF 'Installed Nix packages (0):' \
+  && ck ok ok "successful empty profile prints (0):" || ck "$r" "zero" "empty profile header"
+r="$(v2a "$TMP/plist.emptyprof")"; rc=$?
+ck "$rc" 0 "successful empty profile: apps rc=0"
+printf '%s\n' "$r" | grep -q '^==> Apps:' \
+  && ck ok ok "empty apps still prints the Apps: header" || ck "$r" "apps-header" "Apps header"
+printf '%s\n' "$r" | grep -q 'No installed Nix packages ship .desktop files.' \
+  && ck ok ok "empty apps keeps the existing warn" || ck "$r" "apps-warn" "apps warn"
+
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST_FAIL=1 run "$V2P" list 2>"$TMP/e.list")"; rc=$?
+[[ $rc -ne 0 ]] && ck nonzero nonzero "failing list read: rc != 0 (got $rc)" || ck "$rc" nonzero "failing list rc"
+[[ -z "$r" ]] && ck empty empty "failing list read: stdout is empty (no header, no rows)" || ck "$r" empty "failing list stdout"
+grep -q 'error: simulated profile list failure' "$TMP/e.list" \
+  && ck ok ok "failing list read: nix's stderr reaches the user" || ck "$(cat "$TMP/e.list")" "stderr" "list stderr"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST_FAIL=1 run "$V2P" apps 2>"$TMP/e.apps")"; rc=$?
+[[ $rc -ne 0 ]] && ck nonzero nonzero "failing apps read: rc != 0 (got $rc)" || ck "$rc" nonzero "failing apps rc"
+[[ -z "$r" ]] && ck empty empty "failing apps read: stdout is empty (no header, no warn)" || ck "$r" empty "failing apps stdout"
+grep -q 'error: simulated profile list failure' "$TMP/e.apps" \
+  && ck ok ok "failing apps read: nix's stderr reaches the user" || ck "$(cat "$TMP/e.apps")" "stderr" "apps stderr"
+
+step "issue #18: v1 list/apps golden (byte-identical)"
+VP1="$TMP/v1prof"; mkdir -p "$VP1" "$TMP/v1store/pkgs-user-environment"
+ln -s "$TMP/v1store/pkgs-user-environment" "$VP1/profile"
+mkdir -p "$TMP/v1apps/store/share/applications"
+: > "$TMP/v1apps/store/share/applications/geany.desktop"
+cat > "$TMP/shim/nix-env" <<EOF
+#!/bin/bash
+echo "nix-env \$*" >> "$TMP/log"
+if [[ "\${1:-}" == "-q" && "\${2:-}" == "--out-path" ]]; then
+  echo "v1pkg-1.0 $TMP/v1apps/store"
+else
+  printf 'hello-2.12.1\nneovim-0.10.0\n'
+fi
+exit 0
+EOF
+chmod +x "$TMP/shim/nix-env"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 0 "v1 list golden rc=0"
+ck "$r" "$(printf '%s\n' '==> Installed Nix packages:' 'hello-2.12.1' 'neovim-0.10.0')" "v1 list output is byte-identical (header before the nix-env call)"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" apps 2>&1)"; rc=$?
+ck "$rc" 0 "v1 apps golden rc=0"
+ck "$r" "$(printf '%s\n' '==> Installed packages with .desktop files:' 'v1pkg-1.0' '  geany.desktop')" "v1 apps output is byte-identical"
+
+cat > "$TMP/shim/nix-env" <<EOF
+#!/bin/bash
+exit 3
+EOF
+chmod +x "$TMP/shim/nix-env"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 3 "v1 list passes nix-env's rc through (3)"
+ck "$r" '==> Installed Nix packages:' "v1 header prints BEFORE the nix-env call (failure-path byte identity)"
 
 step "R6 --no-restart both spellings"
 cat > "$TMP/shim/nix-env" <<EOF
