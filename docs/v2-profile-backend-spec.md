@@ -54,7 +54,8 @@ the merge:
 2. "no blanket ok" left an empty successful run indistinguishable from
    a silent failure. Rev 7 narrows the suppression: when the profile
    has NO path elements and the run is a full upgrade (no package
-   arguments), the dry run covered every element, and the v2 branches
+   arguments), every element was checked (the update preview's dry run,
+   or upgrade's own --all scan), and the v2 branches
    emit v1's two honest lines; with any path element the suppression
    stands, because nix never checked those elements and no line may
    claim they are current, and a targeted upgrade reports only what it
@@ -337,7 +338,8 @@ tests/run.sh:107-108 and :121 stay green).
   are already up to date." from the preview (the v1 line 717 stays
   byte-identical and unreachable on v2) and no "Everything is up to
   date." from upgrade. (rev 7, issue #16: with zero path elements a
-  full run's dry run covered every element, so on a full upgrade the
+  full run covered every element (the update preview's dry run, or
+  upgrade's own --all scan), so on a full upgrade the
   v2 branches DO emit those two lines there — honest only in that
   case; see the Rev 7 addendum.)
   nix's per-element "not added from a flake"

@@ -423,6 +423,10 @@ r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade he
 ck "$rc" 0 "targeted upgrade with nothing to do rc=0"
 printf '%s' "$r" | grep -qi 'up to date' && ck "$r" "no-targeted-blanket" "targeted empty upgrade prints no blanket line (rev 7: full-run only)" || ck ok ok "targeted empty upgrade prints no blanket line"
 : > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.mixed" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade on a mixed profile rc=0"
+printf '%s' "$r" | grep -q 'no flake source' && ck "$r" "no-targeted-path-note" "targeted upgrade never prints the path block (fails if the arg-count guard on the path tail is dropped)" || ck ok ok "targeted upgrade never prints the path block"
+: > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 run "$V2P" upgrade hello 2>&1)"; rc=$?
 ck "$rc" 7 "targeted upgrade failure rc=nix's rc (7)"
 printf '%s' "$r" | grep -q "upgrade failed (exit 7).*hello" && ck ok ok "targeted failure names the package and the rc" || ck "$r" "warn-pkg" "targeted failure warning"
