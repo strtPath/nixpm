@@ -53,10 +53,12 @@ the merge:
 
 2. "no blanket ok" left an empty successful run indistinguishable from
    a silent failure. Rev 7 narrows the suppression: when the profile
-   has NO path elements the dry run covered every element, and the v2
-   branches emit v1's two honest lines; with any path element the
-   suppression stands, because nix never checked those elements and no
-   line may claim they are current.
+   has NO path elements and the run is a full upgrade (no package
+   arguments), the dry run covered every element, and the v2 branches
+   emit v1's two honest lines; with any path element the suppression
+   stands, because nix never checked those elements and no line may
+   claim they are current, and a targeted upgrade reports only what it
+   upgraded.
 
 The rc contract is unchanged: failures still propagate. R4 carries the
 inline amendment; tests pin both directions (flake-only fixture must
@@ -340,11 +342,11 @@ tests/run.sh:107-108 and :121 stay green).
   nix's per-element "not added from a flake"
   warnings are swallowed, not echoed raw.
 - **v2 owns its summary tail** (this is what makes the additive
-  constraint implementable): the cmd_upgrade v2 branch prints its
-  own tail — "Upgrades applied:" block when non-empty, labelled
-  path-element block when count > 0, no blanket ok when count > 0
-  (rev 7: "Everything is up to date." when count == 0 and nothing
-  was applied) — then
+  constraint implementable): on a full upgrade (no package arguments)
+  the cmd_upgrade v2 branch prints its own tail — "Upgrades applied:"
+  block when non-empty, labelled path-element block when count > 0,
+  "Everything is up to date." when count == 0 and nothing was applied
+  (rev 7) — and on a targeted upgrade it prints none of these; then
   calls `_post_install_reload` and RETURNS before reaching lines
   778-784, which stay byte-identical v1 code.
 - Per-package: validate the selector against `list --json` (same

@@ -171,9 +171,10 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   printf '%s' "$out" | grep -q 'nixexprs.tar.zst' && ck "$out" "no-urls" "no raw URLs in summary" || ck ok ok "no raw URLs in summary"
   printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "no-blanket" "no blanket up-to-date line on v2" || ck ok ok "no blanket up-to-date line on v2"
   : > "$TMP/log"
-  out="$(NIXPM_TEST_UPGRADE_FAIL=1 pv "$TMP/up.clean")"; rc=$?
-  ck "$rc" 1 "failed dry run surfaces rc=1 (H2: no silent set -e abort)"
-  printf '%s' "$out" | grep -q 'dry run failed' && ck ok ok "dry-run failure is reported" || ck "$out" "warn" "dry-run failure warning"
+  out="$(NIXPM_TEST_UPGRADE_FAIL=7 pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 7 "failed dry run returns nix's rc unchanged (H2: no silent set -e abort)"
+  printf '%s' "$out" | grep -q 'dry run failed (exit 7)' && ck ok ok "dry-run failure warning carries nix's rc" || ck "$out" "warn" "dry-run failure warning"
+  printf '%s' "$out" | grep -q 'no flake source' && ck "$out" "no-path-note" "flake-only failure must not print a 0-package path note (fails if the preview guard is dropped)" || ck ok ok "flake-only preview failure prints no path note"
   out="$(pv "$TMP/up.path")"
   printf '%s' "$out" | grep -q 'no flake source' && ck ok ok "path-element block fires (B3-i, both surfaces)" || ck "$out" "path-note" "path-element block"
   # issue #16: an empty summary file must never abort the renderer, and the
@@ -181,10 +182,10 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   # every element (up.clean has none without originalUrl; up.path has one).
   : > "$TMP/up.empty"
   ( set -o pipefail; _v2_upgrade_summary "$TMP/up.empty" > "$TMP/rend.out" ); rc=$?
-  ck "$rc" 0 "empty summary: renderer exits 0 under pipefail (dies if the guard is removed)"
+  ck "$rc" 0 "empty summary: renderer returns 0 under pipefail (returns 1 if the guard is removed)"
   [[ ! -s "$TMP/rend.out" ]] && ck ok ok "empty summary renders nothing" || ck "$(cat "$TMP/rend.out")" "quiet" "empty summary quiet"
-  out="$(pv "$TMP/up.clean")"; rc=$?
-  ck "$rc" 0 "preview empty-success rc=0 (no set -e abort)"
+  out="$( ( set -e; set -o pipefail; pv "$TMP/up.clean" ) 2>&1 )"; rc=$?
+  ck "$rc" 0 "preview empty-success rc=0 under set -e + pipefail (base aborts at this assignment)"
   printf '%s' "$out" | grep -qi 'up to date' && ck ok ok "flake-only profile + no upgrades: up-to-date line" || ck "$out" "up-to-date" "empty preview message"
   out="$(pv "$TMP/up.path")"; rc=$?
   ck "$rc" 0 "preview empty-success rc=0 with path element"
@@ -390,7 +391,7 @@ v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 upgrade makes ZERO nix-env/ni
 # plist.mixed adds one path element (npath=1, blanket suppressed).
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
-ck "$rc" 0 "upgrade-all with nothing to do rc=0 (issue #16: no set -e abort on empty summary)"
+ck "$rc" 0 "upgrade-all with nothing to do rc=0"
 grep -q 'profile upgrade --all' "$TMP/log" && ck ok ok "upgrade-all calls nix profile upgrade --all" || ck "$(cat "$TMP/log")" "upgrade --all" "upgrade-all call shape"
 printf '%s' "$r" | grep -qi 'up to date' && ck ok ok "upgrade-all says so when there is nothing to do (fails if the blanket elif is removed)" || ck "$r" "up-to-date" "upgrade-all empty message"
 printf '%s\n' '{"version":1,"elements":{"7":{"active":true,"name":"p","attrPath":"p","storePaths":["/nix/store/aaaapathstorehash000000-p-1.0"],"originalUrl":null,"inactive":false},"9":{"active":true,"name":"hello","attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}' > "$TMP/plist.mixed"
@@ -400,14 +401,22 @@ ck "$rc" 0 "upgrade-all empty on mixed profile rc=0"
 printf '%s' "$r" | grep -qi 'up to date' && ck "$r" "no-blanket" "mixed profile: no blanket line (nix skipped path elements)" || ck ok ok "mixed profile: no blanket line"
 printf '%s' "$r" | grep -q 'no flake source' && ck ok ok "mixed profile keeps the path block after an empty run" || ck "$r" "path-note" "mixed path block"
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.mixed" NIXPM_TEST_UPGRADE_FAIL=1 NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
-ck "$rc" 1 "upgrade-all failure rc=1"
-printf '%s' "$r" | grep -q 'upgrade failed' && ck ok ok "upgrade-all failure is reported, never silent (issue #16)" || ck "$r" "warn" "upgrade-all failure warning"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.mixed" NIXPM_TEST_UPGRADE_FAIL=7 NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 7 "upgrade-all failure rc=nix's rc (7), not a generic 1"
+printf '%s' "$r" | grep -q 'upgrade failed (exit 7)' && ck ok ok "upgrade-all failure is reported with nix's rc, never silent (issue #16)" || ck "$r" "warn" "upgrade-all failure warning"
 printf '%s' "$r" | grep -q 'no flake source' && ck ok ok "path note survives the failure path" || ck "$r" "path-note" "path note after failure"
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=1 run "$V2P" upgrade hello 2>&1)"; rc=$?
-ck "$rc" 1 "targeted upgrade failure rc=1"
-printf '%s' "$r" | grep -q "upgrade failed.*hello" && ck ok ok "targeted failure names the package" || ck "$r" "warn-pkg" "targeted failure warning"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 7 "flake-only upgrade-all failure rc=7"
+printf '%s' "$r" | grep -q 'no flake source' && ck "$r" "no-0-note" "flake-only upgrade-all failure must not print a 0-package path note (fails if the -gt 0 guard is dropped)" || ck ok ok "flake-only upgrade-all failure prints no path note"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade with nothing to do rc=0"
+printf '%s' "$r" | grep -qi 'up to date' && ck "$r" "no-targeted-blanket" "targeted empty upgrade prints no blanket line (rev 7: full-run only)" || ck ok ok "targeted empty upgrade prints no blanket line"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 7 "targeted upgrade failure rc=nix's rc (7)"
+printf '%s' "$r" | grep -q "upgrade failed (exit 7).*hello" && ck ok ok "targeted failure names the package and the rc" || ck "$r" "warn-pkg" "targeted failure warning"
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" info nosuchpkg 2>&1)"; rc=$?
