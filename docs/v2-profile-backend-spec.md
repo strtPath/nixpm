@@ -1,7 +1,8 @@
-# nixpm v2 user environments (nix profile) — design spec, rev 6
+# nixpm v2 user environments (nix profile) — design spec, rev 7
 
-Status: REV 5 — SIGNED OFF. Senior GO 2026-12-01 (rev 6 below is a
-corrections addendum verified in code review; no design change). (verdict:
+Status: REV 5 — SIGNED OFF. Senior GO 2026-12-01 (the rev 6 and rev 7
+addenda below are corrections verified in code review and by tests; no
+design change). (verdict:
 ~/.hermes/reviews/nixpm-v2-spec-seniordev-verdict-r5.txt). D1–D4
 ruled by operator 2026-12-01: backend (b) registry-native; update
 pins via `nix registry pin`; all affected verbs in one PR; no
@@ -38,6 +39,32 @@ and reviewing the code:
    says.
 Line citations re-verified against bin/nixpm @ dev (83f0703,
 v0.3.1); `_realpath` corrected to line 436 (435 is its comment).
+
+Rev 7 (2026-12-03) — issue #16 correction, found in a live audit after
+the merge:
+
+1. `_v2_upgrade_summary` on an empty summary file exits 1 under
+   `set -euo pipefail` (no-match grep through a pipeline). The preview's
+   `summary="$(...)"` assignment then aborts the whole verb before its
+   rc check: `nixpm update` on a box where the dry run yields no
+   upgrade lines (or fails outright) died silently with rc 1. v1's
+   `_preview_updates` carries the `|| true` guard and the same lesson
+   in a comment; the v2 port dropped it.
+
+2. "no blanket ok" left an empty successful run indistinguishable from
+   a silent failure. Rev 7 narrows the suppression: when the profile
+   has NO path elements and the run is a full upgrade (no package
+   arguments), every element was checked (the update preview's dry run,
+   or upgrade's own --all scan), and the v2 branches
+   emit v1's two honest lines; with any path element the suppression
+   stands, because nix never checked those elements and no line may
+   claim they are current, and a targeted upgrade reports only what it
+   upgraded.
+
+The rc contract is unchanged: failures still propagate. R4 carries the
+inline amendment; tests pin both directions (flake-only fixture must
+show the line, mixed fixture must not — mutant-verified).
+
 
 ## Context
 
@@ -306,17 +333,26 @@ tests/run.sh:107-108 and :121 stay green).
   wording names both causes because the manifest cannot tell them
   apart, and remove-then-install is safe (rev 6: the side-by-side
   install fails on file conflicts) — AND every
-  blanket message is SUPPRESSED on v2: no "All installed packages
+  blanket message is SUPPRESSED on v2 whenever any element lacks a
+  flake source: no "All installed packages
   are already up to date." from the preview (the v1 line 717 stays
   byte-identical and unreachable on v2) and no "Everything is up to
-  date." from upgrade. nix's per-element "not added from a flake"
+  date." from upgrade. (rev 7, issue #16: with zero path elements a
+  full run covered every element (the update preview's dry run, or
+  upgrade's own --all scan), so on a full upgrade the
+  v2 branches DO emit those two lines there — honest only in that
+  case; see the Rev 7 addendum.)
+  nix's per-element "not added from a flake"
   warnings are swallowed, not echoed raw.
 - **v2 owns its summary tail** (this is what makes the additive
-  constraint implementable): the cmd_upgrade v2 branch prints its
-  own tail — "Upgrades applied:" block when non-empty, labelled
-  path-element block when count > 0, no blanket ok otherwise — then
-  calls `_post_install_reload` and RETURNS before reaching lines
-  778-784, which stay byte-identical v1 code.
+  constraint implementable): on a full upgrade (no package arguments)
+  the cmd_upgrade v2 branch prints its own tail — "Upgrades applied:"
+  block when non-empty, labelled path-element block when count > 0,
+  "Everything is up to date." when count == 0 and nothing was applied
+  (rev 7); a targeted upgrade prints the "Upgrades applied:" block for
+  what it upgraded, but never the path-element block or the blanket
+  line. Then it calls `_post_install_reload` and RETURNS before
+  reaching lines 778-784, which stay byte-identical v1 code.
 - Per-package: validate the selector against `list --json` (same
   matcher as R3 remove); reject pure-numeric args up front ("nix no
   longer supports indices"); no match ⇒ named error, rc 1. nix's
