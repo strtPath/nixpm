@@ -336,9 +336,10 @@ tests/run.sh:107-108 and :121 stay green).
   flake source: no "All installed packages
   are already up to date." from the preview (the v1 line 717 stays
   byte-identical and unreachable on v2) and no "Everything is up to
-  date." from upgrade. (rev 7, issue #16: with zero path elements the
-  dry run covered every element, so the v2 branches DO emit those two
-  lines there — honest only in that case; see the Rev 7 addendum.)
+  date." from upgrade. (rev 7, issue #16: with zero path elements a
+  full run's dry run covered every element, so on a full upgrade the
+  v2 branches DO emit those two lines there — honest only in that
+  case; see the Rev 7 addendum.)
   nix's per-element "not added from a flake"
   warnings are swallowed, not echoed raw.
 - **v2 owns its summary tail** (this is what makes the additive
@@ -346,9 +347,10 @@ tests/run.sh:107-108 and :121 stay green).
   the cmd_upgrade v2 branch prints its own tail — "Upgrades applied:"
   block when non-empty, labelled path-element block when count > 0,
   "Everything is up to date." when count == 0 and nothing was applied
-  (rev 7) — and on a targeted upgrade it prints none of these; then
-  calls `_post_install_reload` and RETURNS before reaching lines
-  778-784, which stay byte-identical v1 code.
+  (rev 7); a targeted upgrade prints the "Upgrades applied:" block for
+  what it upgraded, but never the path-element block or the blanket
+  line. Then it calls `_post_install_reload` and RETURNS before
+  reaching lines 778-784, which stay byte-identical v1 code.
 - Per-package: validate the selector against `list --json` (same
   matcher as R3 remove); reject pure-numeric args up front ("nix no
   longer supports indices"); no match ⇒ named error, rc 1. nix's

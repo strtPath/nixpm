@@ -383,6 +383,15 @@ r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade he
 ck "$rc" 0 "v2 targeted upgrade rc=0"
 grep -q 'profile upgrade 9223372036854775807' "$TMP/log" && ck ok ok "upgrade by element key" || ck "$(cat "$TMP/log")" "profile-upgrade" "upgrade call shape"
 grep -q 'nix-env -u' "$TMP/log" && ck called ok "targeted upgrade makes NO nix-env -u call" || ck ok ok "no nix-env -u on v2"
+# T1 (review r2): a SUCCESSFUL targeted upgrade still prints the applied
+# block — only the path-element block and the blanket line are full-run
+# only. Pins the tail sentence in spec R4.
+: > "$TMP/log"
+printf '%s\n' "upgrading 'hello' from flake 'github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567' to 'github:NixOS/nixpkgs/fedcba9876543210fedcba9876543210fedcba98'" > "$TMP/up.targeted"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.targeted" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade with an upgrade rc=0"
+printf '%s' "$r" | grep -q 'Upgrades applied:' && ck ok ok "targeted success prints the applied block (fails if the tail is gated on arg count)" || ck "$r" "applied-header" "targeted applied block"
+printf '%s' "$r" | grep -q 'hello: 0123456789ab -> fedcba987654' && ck ok ok "targeted success renders its rev transition" || ck "$r" "rendered" "targeted rendered line"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 upgrade makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 upgrade"
 
 
