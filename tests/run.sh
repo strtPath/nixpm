@@ -137,6 +137,13 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   grep -q 'NIXPM_MIN_INDEX_MEM_MB=0' "$TMP/g.out" && ck ok ok "refusal names the override" || ck miss ok "override hint"
   grep -qE 'found [0-9]+MiB' "$TMP/g.out" && ck ok ok "refusal reports MiB, not MB" || ck "$(cat "$TMP/g.out")" mib "MiB wording"
   grep -qE 'needs ~[0-9]+GiB' "$TMP/g.out" && ck ok ok "requirement is labelled GiB, not GB" || ck "$(cat "$TMP/g.out")" gib "GiB wording"
+  # need=7000 is not a multiple of 1024: ceil is 7, floor is 6, a 2048 divisor
+  # is 4 and a hardcoded number is 99. Pin the value, not just the label.
+  printf 'MemTotal: 6000000 kB\n' > "$TMP/mi_odd"   # 5859 MiB
+  ( NIXPM_MIN_INDEX_MEM_MB=7000 NIXPM_MEMINFO_FILE="$TMP/mi_odd" _full_eval_gate 'x' ) > "$TMP/g3.out" 2>&1
+  grep -qxF '==> Low-RAM mode: x needs ~7GiB of memory (found 5859MiB) and can freeze this machine.' "$TMP/g3.out" \
+    && ck ok ok "requirement is ceil(need/1024), not floor, a divisor slip or a constant" \
+    || ck "$(cat "$TMP/g3.out")" ceil "requirement value"
   grep -q 'install <name>' "$TMP/g.out" && ck ok ok "search hint owned by gate" || ck miss ok "gate hint"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' upgrade ) > "$TMP/g2.out" 2>&1
   grep -q 'upgrade <name>' "$TMP/g2.out" && ck ok ok "upgrade hint for upgrade op" || ck miss ok "upgrade hint"
@@ -421,6 +428,8 @@ r="$(run "$NONIXPATH" --version 2>&1)"; rc=$?
 ck "$rc|$r" "0|nixpm $srcver" "--version works with no nix and prints the source version (R1)"
 r="$(run "$NONIXPATH" help 2>&1)"; rc=$?
 ck "$rc" 0 "help works with no nix (R1)"
+printf '%s\n' "$r" | grep -q 'much RAM, in MiB' \
+  && ck ok ok "help labels the gate in MiB" || ck "$r" help-mib "help MiB"
 printf '%s' "$r" | grep -q '"info" refuse' && ck ok ok "help low-RAM note names info (#12 review)" || ck miss ok "help names info"
 r="$(run "$NONIXPATH" install x 2>&1)"; rc=$?
 printf '%s' "$r" | grep -qF '\n' && haslit=yes || haslit=no
