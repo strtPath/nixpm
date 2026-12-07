@@ -188,6 +188,7 @@ _nix_x() {
 # among the leading feature flags). Everything else (search, eval, profile
 # list, registry pin) only reads attributes/meta, which pure eval already
 # allows — do not route them here.
+
 # D2's recognition check, hoisted out of the helper so the warn is visible
 # before any caller redirects stderr: three of the four call sites run inside
 # _upgrade_run_v2, which captures stderr and prints only the last error block.

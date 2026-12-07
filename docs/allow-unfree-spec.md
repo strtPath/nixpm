@@ -1,4 +1,4 @@
-# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 5
+# nixpm unfree-package eval (allow_unfree knob) — design spec, rev 5a
 
 Status: round 1 NO-GO, 8 blockers (verdict:
 ~/.hermes/reviews/nixpm-unfree-spec-seniordev-verdict-r1.txt), closed
@@ -138,17 +138,16 @@ Change: one helper next to `_nix_x` (176–179), e.g.
       elif [[ -z "$v" || "$v" =~ ^(0|false|no|off)$ ]]; then
         _nix_x "$@"
       else
-        if [[ -z "${_NIXPM_UNFREE_WARNED:-}" ]]; then
-          warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
-          _NIXPM_UNFREE_WARNED=1
-        fi
+        _nix_unfree_check
         _nix_x "$@"
       fi
     }
 
-Behaviour-verified with this exact snippet (bash, five cases):
+Behaviour-verified (bash, five cases):
 default/`false`/empty → silent off; `YES` → on, `--impure` appended;
-`tru` → exactly one warn line. The middle branch is load-bearing:
+`tru` → exactly one warn line. The warn itself lives in
+`_nix_unfree_check` (rev 5a), not in this snippet's else; the helper's off
+path calls it. The middle branch is load-bearing:
 `: "${NIXPM_ALLOW_UNFREE:=false}"` makes the *default* a non-empty
 value, so an `-n`-guarded warn fires on every default run (round-3
 probe: `env -u NIXPM_ALLOW_UNFREE` → `false not recognised`).

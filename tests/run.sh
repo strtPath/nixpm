@@ -334,7 +334,7 @@ NIXERR
   r3 "$TMP/td.twoblock" "$TMP/err.twoblock"
   ck "$(cat "$TMP/r3.rc")" 1 "two error blocks: nix's rc still returned"
   grep -qxF "  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')" "$TMP/r3.err" \
-    && ck ok ok "last error: block is the anchor (final reason shown)" || ck "$(cat "$TMP/r3.err")" last-anchor "last-block anchor"
+    && ck ok ok "final reason printed verbatim (the anchor row below is the killer)" || ck "$(cat "$TMP/r3.err")" last-anchor "last-block reason"
   ck "$(grep -c 'transient early failure' "$TMP/r3.err")" 0 "an earlier error: block is never shown (red on a first-anchor mutant)"
 
   cat > "$TMP/err.twelve" <<'NIXERR'
@@ -368,10 +368,14 @@ b 08
 b 09
 b 10
 b 11
+b 12
+b 13
+b 14
 NIXERR
   r3 "$TMP/td.blank" "$TMP/err.blank"
-  ck "$(grep -c '^  ' "$TMP/r3.err")" 10 "blank line inside the block is skipped, not printed"
-  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "blank line does not count toward the cap"
+  ck "$(grep -Ec '^  (error: blank line in the block|b [0-9]+)$' "$TMP/r3.err")" 12 "blank line inside the block is skipped, not printed"
+  grep -qxF '  ... 1 later lines omitted ...' "$TMP/r3.err" \
+    && ck ok ok "blank line does not count toward the cap (13 non-blank -> one omitted)" || ck "$(cat "$TMP/r3.err")" blank-cap "blank cap"
 
   cat > "$TMP/err.noanchor" <<'NIXERR'
 warning: only chatter here
@@ -700,6 +704,9 @@ r="$(NIXPM_ALLOW_UNFREE=tru NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist
 ck "$rc" 0 "tru: treated as off, installs succeed"
 ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
   "tru: exactly one warning naming the bad value, even across two packages"
+printf '%s\n' "$r" | awk '/not recognised/{w=NR} /Installing hello/{i=NR} END { exit !(w && i && w<i) }' \
+  && ck ok ok "tru: the warning precedes the first install (pins the hoisted install-entry call)" \
+  || ck "$r" "warn-order" "warning order vs install"
 ck "$(grep -c 'profile install' "$TMP/log")" 2 "tru: the second package still installed after the warning"
 ck "$(grep -c -- '--impure' "$TMP/log")" 0 "tru: no nix call got --impure"
 grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
