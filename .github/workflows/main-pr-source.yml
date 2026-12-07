@@ -1,0 +1,25 @@
+name: main-pr-source
+
+# main is release-only: the one PR it accepts comes from dev. Branch
+# protection handles "a PR is required at all"; this check handles the source,
+# which branch protection cannot express. It runs on dev PRs too so the check
+# has a green history before it starts gating releases.
+on:
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  main-pr-from-dev:
+    name: main-pr-from-dev
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require dev as the head branch for main PRs
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$BASE_REF" = "main" ] && [ "$HEAD_REF" != "dev" ]; then
+            echo "::error::PRs into main must come from dev (head is '${HEAD_REF}')"
+            exit 1
+          fi
+          echo "ok: base=${BASE_REF} head=${HEAD_REF}"
