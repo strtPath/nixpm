@@ -136,6 +136,7 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' ) > "$TMP/g.out" 2>&1; ck "$?" 1 "below-threshold refuses"
   grep -q 'NIXPM_MIN_INDEX_MEM_MB=0' "$TMP/g.out" && ck ok ok "refusal names the override" || ck miss ok "override hint"
   grep -qE 'found [0-9]+MiB' "$TMP/g.out" && ck ok ok "refusal reports MiB, not MB" || ck "$(cat "$TMP/g.out")" mib "MiB wording"
+  grep -qE 'needs ~[0-9]+GiB' "$TMP/g.out" && ck ok ok "requirement is labelled GiB, not GB" || ck "$(cat "$TMP/g.out")" gib "GiB wording"
   grep -q 'install <name>' "$TMP/g.out" && ck ok ok "search hint owned by gate" || ck miss ok "gate hint"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' upgrade ) > "$TMP/g2.out" 2>&1
   grep -q 'upgrade <name>' "$TMP/g2.out" && ck ok ok "upgrade hint for upgrade op" || ck miss ok "upgrade hint"

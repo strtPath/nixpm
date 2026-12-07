@@ -268,7 +268,7 @@ _full_eval_gate() {
     upgrade) hint="Upgrade packages one at a time — 'nixpm upgrade <name>' only touches that one." ;;
     *)       hint="Install packages directly by name — 'nixpm install <name>' instantiates only that one attr." ;;
   esac
-  err "Low-RAM mode: ${what} needs ~$(( (need + 1023) / 1024 ))GB of memory (found ${mem}MiB) and can freeze this machine."
+  err "Low-RAM mode: ${what} needs ~$(( (need + 1023) / 1024 ))GiB of memory (found ${mem}MiB) and can freeze this machine."
   err "$hint"
   err "Or set NIXPM_MIN_INDEX_MEM_MB=0 to try anyway."
   return 1
