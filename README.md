@@ -28,7 +28,7 @@ A tiny, friendly package-manager wrapper around [Nix](https://nixos.org/). Inspi
 curl -fsSL https://raw.githubusercontent.com/strtPath/nixpm/main/scripts/install.sh | bash
 ```
 
-`main` is the release line — that URL always serves the latest tagged nixpm.
+`main` carries the current installer; the script resolves the newest tagged release and checksum-verifies the binary it installs.
 
 ### First time on plain Linux (not NixOS)
 
