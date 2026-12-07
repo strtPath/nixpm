@@ -148,6 +148,19 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   grep -qF 'needs ~6GiB of memory (found 5859MiB)' "$TMP/g4.out" \
     && ck ok ok "6144 MiB is ~6GiB (kills +1024, /1024+1 and decimal-divisor spellings)" \
     || ck "$(cat "$TMP/g4.out")" ceil-boundary "ceil boundary"
+  # A single sample cannot separate ceil(need/1024) from (need+b)/1024 for an
+  # arbitrary b. Residues 0/1/512/1023 do: r=0 is an exact multiple, r=1 trips
+  # b<0, r=512 trips b>=512, r=1023 trips any b>0. Oracle: smallest k with
+  # k*1024 >= need, computed by a loop, not by the +1023 trick.
+  printf 'MemTotal: 1024000 kB\n' > "$TMP/mi_low"
+  bad=""
+  for r in 0 1 512 1023; do
+    need=$((6144 + r)); k=0
+    while (( k * 1024 < need )); do k=$((k + 1)); done
+    out="$(NIXPM_MIN_INDEX_MEM_MB="$need" NIXPM_MEMINFO_FILE="$TMP/mi_low" _full_eval_gate 'x' 2>&1)"
+    printf '%s\n' "$out" | grep -q "needs ~${k}GiB of memory" || bad="$bad r=${r}(want ${k})"
+  done
+  ck "$bad" "" "ceil pinned at residues 0/1/512/1023 (independent oracle)"
   grep -q 'install <name>' "$TMP/g.out" && ck ok ok "search hint owned by gate" || ck miss ok "gate hint"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' upgrade ) > "$TMP/g2.out" 2>&1
   grep -q 'upgrade <name>' "$TMP/g2.out" && ck ok ok "upgrade hint for upgrade op" || ck miss ok "upgrade hint"
