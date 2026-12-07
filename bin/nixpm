@@ -188,6 +188,19 @@ _nix_x() {
 # among the leading feature flags). Everything else (search, eval, profile
 # list, registry pin) only reads attributes/meta, which pure eval already
 # allows — do not route them here.
+# D2's recognition check, hoisted out of the helper so the warn is visible
+# before any caller redirects stderr: three of the four call sites run inside
+# _upgrade_run_v2, which captures stderr and prints only the last error block.
+# Verb entries call this first; _nix_x_unfree calls it on its off path so a
+# direct caller still warns once.
+_nix_unfree_check() {
+  local v="${NIXPM_ALLOW_UNFREE,,}"
+  [[ -z "$v" || "$v" =~ ^(1|true|yes|0|false|no|off)$ ]] && return 0
+  [[ -n "${_NIXPM_UNFREE_WARNED:-}" ]] && return 0
+  warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
+  _NIXPM_UNFREE_WARNED=1
+}
+
 _nix_x_unfree() {
   local v="${NIXPM_ALLOW_UNFREE,,}"
   if [[ "$v" =~ ^(1|true|yes)$ ]]; then
@@ -195,10 +208,7 @@ _nix_x_unfree() {
   elif [[ -z "$v" || "$v" =~ ^(0|false|no|off)$ ]]; then
     _nix_x "$@"
   else
-    if [[ -z "${_NIXPM_UNFREE_WARNED:-}" ]]; then
-      warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
-      _NIXPM_UNFREE_WARNED=1
-    fi
+    _nix_unfree_check
     _nix_x "$@"
   fi
 }
@@ -717,7 +727,7 @@ _update_index_v2() {
 _upgrade_run_v2() {
   local sumfile="$1"
   shift
-  local errfile rc=0
+  local errfile rc=0 uv
   errfile="$(mktemp)" || die "Failed to create a temporary file."
   # `|| rc=$?`: a bare call aborts under set -e at the assignment and skips
   # the summary and the cleanup (review H2).
@@ -742,7 +752,12 @@ _upgrade_run_v2() {
         if (n > 12) printf "  ... %d later lines omitted ...\n", n - 12
       }' "$errfile" >&2
     if grep -qF 'has an unfree license' "$errfile"; then
-      printf '%s\n' 'To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.' >&2
+      # Already on: the remaining trip is config.nix (allowUnfree=false, or a
+      # predicate that excludes this package), so naming the knob would mislead.
+      uv="${NIXPM_ALLOW_UNFREE,,}"
+      if [[ ! "$uv" =~ ^(1|true|yes)$ ]]; then
+        printf '%s\n' 'To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.' >&2
+      fi
     fi
   fi
   rm -f "$errfile"
@@ -750,6 +765,7 @@ _upgrade_run_v2() {
 }
 
 _preview_updates_v2() {
+  _nix_unfree_check
   _full_eval_gate "the upgrade preview (re-fetches every flake-sourced entry)" upgrade \
       || { info "Skipped the update preview on low memory. Run 'nixpm upgrade' manually when ready."; return 0; }
   _require_jq
@@ -783,6 +799,7 @@ _preview_updates_v2() {
 }
 
 _install_v2() {
+  _nix_unfree_check
   _require_jq
   local pkg json
   for pkg in "$@"; do
@@ -955,6 +972,7 @@ _apps_v2() {
 }
 
 _upgrade_v2() {
+  _nix_unfree_check
   _require_valid_nixpkgs_ref
   _require_jq
   if [[ $# -eq 0 ]]; then
@@ -1670,8 +1688,8 @@ ${C_B}Commands:${C_RST}
 ${C_B}Configuration:${C_RST} ~/.config/nixpm/config (bash-sourced)
   NIXPM_NIXPKGS="nixpkgs"       # Nix attribute path (or channel name)
   NIXPM_RESTART_MENU="auto"     # true | false | auto
-  NIXPM_ALLOW_UNFREE="false"   # v2: allow unfree packages (true|1|yes;
-                               # false|no|0|off = off)
+  NIXPM_ALLOW_UNFREE="false"    # v2: allow unfree packages (true|1|yes;
+                                # false|no|0|off = off)
   NIXPM_SEARCH_CACHE_DIR=...    # Dir for the local search index (default: ~/.cache/nixpm)
   NIXPM_SEARCH_TTL=86400        # Seconds before an index is rebuilt on search
   NIXPM_SEARCH_WORKERS=4        # Eval workers on cold index build (upstream nix

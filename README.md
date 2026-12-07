@@ -188,6 +188,7 @@ NIXPM_RESTART_MENU="auto"
 # Allow unfree packages for install/upgrade on the v2 backend
 #   true|1|yes      = run those nix calls with NIXPKGS_ALLOW_UNFREE=1 --impure
 #   false|no|0|off  = leave nix's licence policy alone (default)
+# --impure also makes those four calls read ~/.config/nixpkgs/config.nix again.
 NIXPM_ALLOW_UNFREE="false"
 
 # --- Search speed (optional) ---

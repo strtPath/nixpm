@@ -222,6 +222,14 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   grep -A1 -xF "$NIXPREFIX profile upgrade --all --dry-run --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
     && ck ok ok "preview knob on: the dry run's own call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "preview knob-on env"
 
+  # N1 (PR #23 round 1): the check must run before the capture, so a bad value
+  # is visible from the preview path and not eaten by _upgrade_run_v2.
+  : > "$TMP/log"
+  out="$(NIXPM_ALLOW_UNFREE=tru pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 0 "preview bad value: rc=0"
+  ck "$(printf '%s\n' "$out" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+    "preview bad value: one visible warning through _preview_updates_v2 (red on the pre-hoist head)"
+
   step "issue #17: NIXPM_ALLOW_UNFREE grammar"
   ck "$NIXPM_ALLOW_UNFREE" false "materialised default is a recognised OFF value"
   uf(){ local val="$1"; shift; NIXPM_ALLOW_UNFREE="$val" PATH="$TMP/shim:$NONIXPATH" _nix_x_unfree "$@" 2>&1; }
@@ -316,6 +324,72 @@ NIXERR
     && ck ok ok "other failure: excerpt printed" || ck "$(cat "$TMP/r3.err")" excerpt "other excerpt"
   ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3.err")" 0 "other failure: no unfree hint"
   ck "$(find "$TMP/td.other" -mindepth 1 | wc -l | tr -d ' ')" 0 "other failure: temp file removed"
+
+  cat > "$TMP/err.twoblock" <<'NIXERR'
+error: transient early failure that must not be shown
+retrying once
+error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+final detail one
+NIXERR
+  r3 "$TMP/td.twoblock" "$TMP/err.twoblock"
+  ck "$(cat "$TMP/r3.rc")" 1 "two error blocks: nix's rc still returned"
+  grep -qxF "  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')" "$TMP/r3.err" \
+    && ck ok ok "last error: block is the anchor (final reason shown)" || ck "$(cat "$TMP/r3.err")" last-anchor "last-block anchor"
+  ck "$(grep -c 'transient early failure' "$TMP/r3.err")" 0 "an earlier error: block is never shown (red on a first-anchor mutant)"
+
+  cat > "$TMP/err.twelve" <<'NIXERR'
+error: boundary reason
+b 02
+b 03
+b 04
+b 05
+b 06
+b 07
+b 08
+b 09
+b 10
+b 11
+b 12
+NIXERR
+  r3 "$TMP/td.twelve" "$TMP/err.twelve"
+  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "exactly 12 non-blank lines: no omission marker"
+  grep -qxF '  b 12' "$TMP/r3.err" \
+    && ck ok ok "exactly 12: the last line is shown" || ck "$(cat "$TMP/r3.err")" twelve "twelfth line shown"
+
+  cat > "$TMP/err.blank" <<'NIXERR'
+error: blank line in the block
+b 02
+b 03
+
+b 05
+b 06
+b 07
+b 08
+b 09
+b 10
+b 11
+NIXERR
+  r3 "$TMP/td.blank" "$TMP/err.blank"
+  ck "$(grep -c '^  ' "$TMP/r3.err")" 10 "blank line inside the block is skipped, not printed"
+  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "blank line does not count toward the cap"
+
+  cat > "$TMP/err.noanchor" <<'NIXERR'
+warning: only chatter here
+fatal: a failure with no error: line
+NIXERR
+  r3 "$TMP/td.noanchor" "$TMP/err.noanchor"
+  ck "$(cat "$TMP/r3.rc")" 1 "no anchor: nix's rc still returned"
+  ck "$(wc -c < "$TMP/r3.err" | tr -d ' ')" 0 "no anchor: nothing is dumped (red if the anchor guard is dropped)"
+
+  r3on(){ local td="$1" f="$2"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+        NIXPM_ALLOW_UNFREE=true TMPDIR="$td" NIXPM_TEST_UPGRADE_FAIL=1 NIXPM_TEST_UPGRADE_FAIL_OUT="$f" \
+          PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+          >"$TMP/r3o.out" 2>"$TMP/r3o.err"
+        echo "$?" > "$TMP/r3.rc"; }
+  r3on "$TMP/td.on" "$TMP/err.long"
+  grep -qF 'has an unfree license' "$TMP/r3o.err" \
+    && ck ok ok "knob on + unfree failure: the reason is still shown" || ck "$(cat "$TMP/r3o.err")" on-reason "knob-on reason"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3o.err")" 0 "knob already on: the hint is suppressed (it would name a set knob)"
   r3ok(){ local td="$1"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
           TMPDIR="$td" NIXPM_TEST_UPGRADE_OUT="$TMP/up.out" \
             PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
@@ -609,6 +683,13 @@ grep -qx "$NIXPREFIX profile upgrade 9223372036854775807 --impure" "$TMP/log" \
   && ck ok ok "targeted knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "targeted knob-on argv"
 grep -A1 -xF "$NIXPREFIX profile upgrade 9223372036854775807 --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
   && ck ok ok "targeted knob on: the upgrade call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "targeted knob-on env"
+
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=tru NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all tru: rc=0"
+ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+  "upgrade-all tru: one visible warning (N1: was swallowed by the captured stderr)"
+ck "$(grep -c -- '--impure' "$TMP/log")" 0 "upgrade-all tru: no --impure in any nix call"
 r="$(run "$NONIXPATH" help 2>&1)"
 printf '%s\n' "$r" | grep -q 'NIXPM_ALLOW_UNFREE' \
   && ck ok ok "help Configuration block lists the unfree knob" || ck miss ok "help unfree knob"
