@@ -16,6 +16,17 @@ D3's window mechanics amended per round 2, ruled policy unchanged
 Line citations re-verified against bin/nixpm @ dev (9f23b2e) by
 author and reviewer.
 
+Rev 5a (2026-12-07, PR #23 round 1): D2's warn is hoisted into
+`_nix_unfree_check`, called at the top of `_preview_updates_v2`,
+`_install_v2` and `_upgrade_v2`, and from `_nix_x_unfree`'s off path.
+Round 1 found "warn inside the helper" unsatisfiable where
+`_upgrade_run_v2` captures stderr: the warn was captured, the success
+path deleted the file, and the failure path printed only the last
+`error:` block, so a typo was silent on preview and both upgrade paths.
+The `_NIXPM_UNFREE_WARNED` guard and message stay as ruled; B9's
+constraint (`warn()` is defined after config load) still holds because
+the check runs at verb entry.
+
 ## Context
 
 1. The wall. The live profile carries `bws` and `ratspeak`, which
@@ -149,13 +160,16 @@ Three hard mechanics, all verified on this box:
 * The env var is set as a per-command prefix only. A global export
   would silently make every other nix call impure, voiding R5 and
   making the shim's per-invocation assertion meaningless.
-* D2's warn-once lives INSIDE this helper (B9): `warn()` is defined
-  at bin/nixpm:70 — after the config block — so warning at config
-  load calls an undefined function and dies under `set -e`. The
-  `_NIXPM_UNFREE_WARNED` guard keeps the per-element loops
-  (`_install_v2` :731, `_upgrade_v2` :861) to one warning per
-  process, and the helper definition is already an allowed-diff
-  region (R5), so warn costs no extra surface. OFF spellings
+* D2's warn-once is hoisted to `_nix_unfree_check` (rev 5a). It runs
+  at the top of `_preview_updates_v2`, `_install_v2` and `_upgrade_v2`
+  — before any stderr redirection — and also from `_nix_x_unfree`'s
+  off path, so direct callers still warn once. B9's constraint stands:
+  `warn()` is defined at bin/nixpm:70, after the config block, so the
+  check cannot run at config load. The `_NIXPM_UNFREE_WARNED` guard
+  keeps the per-element loops (`_install_v2`, `_upgrade_v2`) to one
+  warning per process. The warn could not live inside the helper
+  because three of the four sites run under `_upgrade_run_v2`'s
+  captured stderr (PR #23 round 1). OFF spellings
   (`false|no|0|off`, case-insensitive) count as recognised-off and
   stay silent — the R1 default is one of them.
 
@@ -293,8 +307,10 @@ config (Context 3).
 D2 — knob value grammar. RULED (operator, 2026-12-02): accept
 `1|true|yes` case-insensitively; warn once on any other non-empty
 value ("NIXPM_ALLOW_UNFREE=<v> not recognised; treating as off") —
-the warning lives in the helper's guarded else, its only safe home
-(B9: `warn()` is defined at :70, after config load). Recognised OFF
+the warning lives in `_nix_unfree_check`, called at verb entry and from
+the helper's off path (rev 5a; B9's constraint — `warn()` is defined at
+:70, after config load — is why it runs at verb entry, not at config
+load). Recognised OFF
 spellings (`false|no|0|off`) are silent off — "other non-empty value"
 means *unrecognised* ones; the default `false` must not self-warn
 (round-3 finding).
