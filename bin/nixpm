@@ -32,7 +32,7 @@ fi
 # ---------------------------------------------------------------------------
 # Hardcoded globals (override via config or env)
 # ---------------------------------------------------------------------------
-readonly NIXPM_VERSION="0.3.1"
+readonly NIXPM_VERSION="0.4.0"
 
 # ---------------------------------------------------------------------------
 # Configuration (sourced from file, optional)
@@ -780,27 +780,63 @@ _remove_v2() {
   done
 }
 
+# Display name for a v2 profile element, shared by the list and apps row
+# programs. attrPath wins (output-type prefix stripped, qualified parents
+# kept), then name, then the element key; a numeric key is a profile index,
+# never a pname, so it renders as "?". The call shape is fixed: the entry is
+# the jq input and the key is passed explicitly, which keeps `$` out of the
+# row programs so the one SC2016 disable below is provably enough.
+# shellcheck disable=SC2016  # jq program: $k is a jq variable, not shell
+_JQ_DISP='def disp($k):
+  (if (.value.attrPath // "") != ""
+   then (.value.attrPath
+         | if test("#") then sub("^[^#]*#"; "") else . end
+         | sub("^(legacyPackages|packages|devShells)\\.[^.]+\\."; ""))
+   else "" end) as $a
+  | (if $a != "" then $a
+     elif ((.value.name // "") != "") then .value.name
+     elif ($k | test("^[0-9]+$")) then ""
+     else $k end)
+  | if . == "" then "?" else . end;'
+
 _list_v2() {
   _require_jq
-  local key name base disp
-  while IFS=$'\t' read -r key name base; do
-    # Schema drift: old 'nix profile list --json' records name/attrPath and
-    # numeric element keys; the current schema keys elements by NAME and
-    # carries only storePaths. Fall back to the key itself as the name.
-    disp="$name"
-    [[ -n "$disp" ]] || disp="$key"
+  local json rows key disp base total idx_width name_width
+  json="$(_profile_list_json)" || return $?
+  total="$(printf '%s\n' "$json" | jq -r '(.elements // {}) | length')" || return 1
+  # One read, one payload: the count and the rows agree by construction.
+  # Records are [element key, display name, store path]; sort by display
+  # name with the element key only as the tiebreak.
+  rows="$(printf '%s\n' "$json" | jq -r "$_JQ_DISP"'
+    (.elements // {}) | to_entries[]
+    | [.key, disp(.key), ((.value.storePaths // [])[0] // "")] | @tsv' \
+    | LC_ALL=C sort -f -t$'\t' -k2,2 -k1,1)" || return 1
+  out "Installed Nix packages (${total}):"
+
+  # Widths come from padded rows only: a row without a store path prints its
+  # name bare and must not widen the columns of the rows that have one.
+  idx_width=4
+  name_width=0
+  while IFS=$'\t' read -r key disp base; do
+    [[ -n "$base" ]] || continue
+    if (( ${#disp} > name_width )); then name_width=${#disp}; fi
+    if [[ "$key" =~ ^[0-9]+$ ]] && (( ${#key} > idx_width )); then idx_width=${#key}; fi
+  done <<< "$rows"
+
+  while IFS=$'\t' read -r key disp base; do
+    if [[ -z "$key$disp$base" ]]; then continue; fi
     if [[ -z "$base" ]]; then
       printf '  %s\n' "$disp"
       continue
     fi
     if [[ "$key" =~ ^[0-9]+$ ]]; then
-      printf '  %-4s %-28s %s\n' "$key" "$disp" "$(_basename_version "$base")"
+      # Numeric keys are profile indices: leading column, two spaces after
+      # the padded index field, then the shared display-name column.
+      printf '  %-*s  %-*s %s\n' "$idx_width" "$key" "$((name_width + 2))" "$disp" "$(_basename_version "$base")"
     else
-      printf '  %-33s %s\n' "$disp" "$(_basename_version "$base")"
+      printf '  %-*s %s\n' "$((name_width + 2))" "$disp" "$(_basename_version "$base")"
     fi
-  done < <(_profile_list_json | jq -r '
-    (.elements // {}) | to_entries[]
-    | [(.key), (.value.name // .value.attrPath // .key), ((.value.storePaths // [])[0] // "")] | @tsv')
+  done <<< "$rows"
 }
 
 _lsderivs_v2() {
@@ -811,41 +847,64 @@ _lsderivs_v2() {
 _apps_v2() {
   _require_jq
   # storePaths is all a converted profile records — there is no environment
-  # link to scan. Per-element output mirrors v1: bold name, indented desktop
-  # basenames, capped at 5 like v1's find|head; a basename already listed
-  # under another element is only noted, never repeated.
-  local name path pfx d base found=0
-  local -A seen=()
-  while IFS=$'\t' read -r name path; do
-    local -a spaths=() dfiles=()
+  # link to scan. Every store path of an element is still searched; rows are
+  # collected first, deduped by desktop id (first owner in payload order),
+  # then sorted by app name and id.
+  local json rows key disp path rec rest pfx d base id name
+  local -a recs=() sorted=()
+  local -A seen=() ncount=()
+  local name_width=0
+  json="$(_profile_list_json)" || return $?
+  rows="$(printf '%s\n' "$json" | jq -r "$_JQ_DISP"'
+      (.elements // {}) | to_entries[]
+      | [.key, disp(.key), ((.value.storePaths // []) | join(";"))] | @tsv')" || return 1
+  out "Apps:"
+
+  while IFS=$'\t' read -r key disp path; do
+    [[ -n "$key$disp$path" ]] || continue
+    local -a spaths=()
     IFS=';' read -ra spaths <<< "$path"
     for pfx in "${spaths[@]}"; do
       [[ -n "$pfx" && -d "$pfx/share/applications" ]] || continue
       for d in "$pfx"/share/applications/*.desktop; do
         [[ -e "$d" ]] || continue
-        base="${d##*/}"; base="${base%.desktop}"
-        if [[ -n "${seen[$base]+x}" ]]; then
-          info "Skipping duplicate .desktop entry '${base}' (already listed)."
-          continue
-        fi
-        seen["$base"]=1
-        dfiles+=("$base")
-        [[ ${#dfiles[@]} -lt 5 ]] || break
+        base="${d##*/}"; id="${base%.desktop}"
+        # Same desktop id twice: the first owner in payload order wins.
+        [[ -n "${seen[$id]+x}" ]] && continue
+        seen[$id]=1
+        name="${id##*.}"
+        # An id ending in a dot has no last segment; an empty subscript in
+        # ncount[] is fatal to a non-interactive shell, so show the id.
+        [[ -n "$name" ]] || name="$id"
+        recs+=("${name}"$'\t'"${id}"$'\t'"${disp}")
       done
     done
-    [[ ${#dfiles[@]} -gt 0 ]] || continue
-    found=1
-    printf "%b%s%b\n" "$C_B" "$name" "$C_RST"
-    for base in "${dfiles[@]}"; do
-      printf '  %s\n' "$base"
-    done
-  done < <(_profile_list_json | jq -r '
-      (.elements // {}) | to_entries[]
-      | [(.value.name // .value.attrPath // (if (.key | test("^[0-9]+$")) then "?" else .key end)), ((.value.storePaths // []) | join(";"))] | @tsv')
-  if [[ $found -eq 0 ]]; then
+  done <<< "$rows"
+
+  if [[ ${#recs[@]} -eq 0 ]]; then
     warn "No installed Nix packages ship .desktop files."
     info "nix profile records install metadata only: storePaths from 'nix profile list --json' replace the environment-link scan."
+    return 0
   fi
+
+  for rec in "${recs[@]}"; do
+    name="${rec%%$'\t'*}"
+    if (( ${#name} > name_width )); then name_width=${#name}; fi
+    ncount[$name]=$(( ${ncount[$name]:-0} + 1 ))
+  done
+  mapfile -t sorted < <(printf '%s\n' "${recs[@]}" | LC_ALL=C sort -f -t$'\t' -k1,1 -k2,2)
+
+  for rec in "${sorted[@]}"; do
+    [[ -n "$rec" ]] || continue
+    name="${rec%%$'\t'*}"; rest="${rec#*$'\t'}"
+    id="${rest%%$'\t'*}"; disp="${rest#*$'\t'}"
+    if (( ${ncount[$name]} > 1 )); then
+      # Two ids share this short name: say which package owns each one.
+      printf '  %-*s %s (%s)\n' "$((name_width + 2))" "$name" "$id" "$disp"
+    else
+      printf '  %-*s %s\n' "$((name_width + 2))" "$name" "$id"
+    fi
+  done
 }
 
 _upgrade_v2() {
@@ -1091,11 +1150,11 @@ cmd_remove() {
 }
 
 cmd_list() {
-  out "Installed Nix packages:"
   if [[ "$(_backend)" == "v2" ]]; then
     _list_v2
     return
   fi
+  out "Installed Nix packages:"
   nix-env -q
 }
 
@@ -1350,11 +1409,11 @@ cmd_info() {
 }
 
 cmd_apps() {
-  out "Installed packages with .desktop files:"
   if [[ "$(_backend)" == "v2" ]]; then
     _apps_v2
     return
   fi
+  out "Installed packages with .desktop files:"
   local found=0
 
   while IFS= read -r line; do
