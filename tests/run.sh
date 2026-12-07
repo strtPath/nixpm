@@ -20,6 +20,9 @@ H="$TMP/home"; mkdir -p "$H"
 export XDG_CONFIG_HOME="$H/.config" XDG_CACHE_HOME="$H/.cache"
 export XDG_STATE_HOME="$H/.local/state" XDG_DATA_HOME="$H/.local/share"
 export NIXPM_SEARCH_CACHE_DIR="$H/.cache/nixpm"
+# The unfree knob must start from a known state no matter what the host
+# shell exports; each fixture below opts in explicitly.
+unset NIXPM_ALLOW_UNFREE NIXPKGS_ALLOW_UNFREE
 export NIXPM_MEMINFO_FILE="$TMP/mi" NIXPM_CGROUP_FILE="$TMP/none"
 printf 'MemTotal:        8000000 kB\n' > "$TMP/mi"
 printf 'MemTotal:        3000000 kB\n' > "$TMP/mi_small"
@@ -41,6 +44,7 @@ mkdir -p "$TMP/shim"; : > "$TMP/log"
 cat > "$TMP/shim/nix" <<EOF
 #!/bin/bash
 echo "nix \$*" >> "$TMP/log"
+echo "env NIXPKGS_ALLOW_UNFREE=\${NIXPKGS_ALLOW_UNFREE-<unset>}" >> "$TMP/log"
 if [[ -n "\${NIXPM_TEST_PLIST_FAIL:-}" && "\$*" == *"profile list --json"* ]]; then
   echo "error: simulated profile list failure" >&2; exit 1
 fi
@@ -52,7 +56,10 @@ if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM
 fi
 if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm -f "\$NIXPM_TEST_PIN_FAIL"; fi
 if [[ "\$*" == *"profile upgrade"* ]]; then
-  if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL:-}" ]]; then echo "error: upgrade dry run exploded" >&2; exit "\$NIXPM_TEST_UPGRADE_FAIL"; fi
+  if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL:-}" ]]; then
+    if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_FAIL_OUT" >&2; else echo "error: upgrade dry run exploded" >&2; fi
+    exit "\$NIXPM_TEST_UPGRADE_FAIL"
+  fi
   if [[ -n "\${NIXPM_TEST_UPGRADE_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_OUT" >&2; fi
   exit 0
 fi
@@ -199,6 +206,206 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   printf '%s\n' '{"version":3,"elements":{"a":{"active":true,"priority":5,"storePaths":["/nix/store/xxxastorehash000000000-a-1.0"]},"c":{"active":true,"priority":5,"storePaths":["/nix/store/zzzcstorehash000000000-c-1.1"]},"b":{"active":true,"attrPath":"legacyPackages.x86_64-linux.b","originalUrl":"flake:nixpkgs","outputs":null,"priority":5,"storePaths":["/nix/store/yyybstorehash000000000-b-2.0"],"url":"https://example/nixexprs.tar.zst"}}}' > "$TMP/up.v3mix"
   out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.v3mix" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _v2_path_element_count)"
   ck "$out" 2 "schema v3: the two elements without originalUrl count as non-flake (fails if the predicate is inverted)"
+
+  step "issue #17: preview honours NIXPM_ALLOW_UNFREE (sourced helper)"
+  NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
+  : > "$TMP/log"
+  pv "$TMP/up.clean" >/dev/null
+  grep -qx "$NIXPREFIX profile upgrade --all --dry-run" "$TMP/log" \
+    && ck ok ok "preview knob off: exact full argv, no --impure" || ck "$(cat "$TMP/log")" off-line "preview knob-off argv"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+    "preview knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+  : > "$TMP/log"
+  NIXPM_ALLOW_UNFREE=true pv "$TMP/up.clean" >/dev/null
+  grep -qx "$NIXPREFIX profile upgrade --all --dry-run --impure" "$TMP/log" \
+    && ck ok ok "preview knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "preview knob-on argv"
+  grep -A1 -xF "$NIXPREFIX profile upgrade --all --dry-run --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+    && ck ok ok "preview knob on: the dry run's own call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "preview knob-on env"
+
+  # N1 (PR #23 round 1): the check must run before the capture, so a bad value
+  # is visible from the preview path and not eaten by _upgrade_run_v2.
+  : > "$TMP/log"
+  out="$(NIXPM_ALLOW_UNFREE=tru pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 0 "preview bad value: rc=0"
+  ck "$(printf '%s\n' "$out" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+    "preview bad value: one visible warning through _preview_updates_v2 (red on the pre-hoist head)"
+
+  step "issue #17: NIXPM_ALLOW_UNFREE grammar"
+  ck "$NIXPM_ALLOW_UNFREE" false "materialised default is a recognised OFF value"
+  uf(){ local val="$1"; shift; NIXPM_ALLOW_UNFREE="$val" PATH="$TMP/shim:$NONIXPATH" _nix_x_unfree "$@" 2>&1; }
+  : > "$TMP/log"
+  out="$( { uf tru eval --json one; uf tru eval --json two; } )"
+  ck "$(printf '%s\n' "$out" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+    "tru: exactly one warning across two calls"
+  grep -qx "$NIXPREFIX eval --json one" "$TMP/log" \
+    && grep -qx "$NIXPREFIX eval --json two" "$TMP/log" \
+    && ck ok ok "tru: both calls stay off (exact full argv)" || ck "$(cat "$TMP/log")" off-lines "tru argv"
+  ck "$(grep -c -- '--impure' "$TMP/log")" 0 "tru: never appends --impure"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=1' "$TMP/log")" 0 "tru: never exports the allow var"
+  : > "$TMP/log"
+  out="$(uf YES eval --json yes-one)"
+  ck "$(printf '%s\n' "$out" | grep -c 'not recognised')" 0 "YES: no warning"
+  grep -qx "$NIXPREFIX eval --json yes-one --impure" "$TMP/log" \
+    && ck ok ok "YES: --impure appended after the subcommand" || ck "$(cat "$TMP/log")" on-line "YES argv"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=1' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+    "YES: every nix call saw NIXPKGS_ALLOW_UNFREE=1"
+  for v in '' false no 0 off; do
+    : > "$TMP/log"
+    out="$(uf "$v" eval --json "off-$v")"
+    ck "$(printf '%s\n' "$out" | grep -c 'not recognised')" 0 "value '${v:-<empty>}': recognised off, silent"
+    grep -qx "$NIXPREFIX eval --json off-$v" "$TMP/log" \
+      && ck ok ok "value '${v:-<empty>}': exact off argv" || ck "$(cat "$TMP/log")" off-line "off argv '${v:-<empty>}'"
+  done
+
+  step "issue #17: upgrade failure excerpt (R3) and unfree hint (R4)"
+  cat > "$TMP/err.long" <<'NIXERR'
+unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache...
+warning: 'upgrade' is a deprecated alias for 'profile upgrade'
+error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+bws note 01
+bws note 02
+bws note 03
+bws note 04
+bws note 05
+bws note 06
+bws note 07
+bws note 08
+bws note 09
+bws note 10
+bws note 11
+bws note 12
+bws note 13
+bws note 14
+bws note 15
+bws note 16
+bws note 17
+bws note 18
+bws note 19
+NIXERR
+  cat > "$TMP/err.short" <<'NIXERR'
+error: getting status of '/nix/store/missing-bws': No such file or directory
+short detail one
+short detail two
+NIXERR
+  cat > "$TMP/err.other" <<'NIXERR'
+warning: some chatter
+error: flake 'nixpkgs' does not provide attribute 'packages.x86_64-linux.not-found'
+other detail one
+NIXERR
+  r3(){ local td="$1" f="$2"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+        TMPDIR="$td" NIXPM_TEST_UPGRADE_FAIL=1 NIXPM_TEST_UPGRADE_FAIL_OUT="$f" \
+          PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+          >"$TMP/r3.out" 2>"$TMP/r3.err"
+        echo "$?" > "$TMP/r3.rc"; }
+  r3 "$TMP/td.long" "$TMP/err.long"
+  ck "$(cat "$TMP/r3.rc")" 1 "long block: nix's rc still returned"
+  grep -qxF "  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')" "$TMP/r3.err" \
+    && ck ok ok "long block: reason line appears verbatim, two-space indented" || ck "$(cat "$TMP/r3.err")" reason "reason excerpt"
+  grep -qxF '  bws note 11' "$TMP/r3.err" \
+    && ck ok ok "long block: 12th non-blank line included (cap slices from the head)" || ck "$(cat "$TMP/r3.err")" cap "twelfth line"
+  ck "$(grep -cF 'bws note 12' "$TMP/r3.err")" 0 "long block: 13th line omitted"
+  grep -qxF '  ... 8 later lines omitted ...' "$TMP/r3.err" \
+    && ck ok ok "long block: marker counts the 8 omitted lines" || ck "$(cat "$TMP/r3.err")" marker "omission marker"
+  awk '/has an unfree license/{r=NR} /later lines omitted/{m=NR} END{exit !(r && m && r<m)}' "$TMP/r3.err" \
+    && ck ok ok "long block: marker sits below the reason" || ck "$(cat "$TMP/r3.err")" order "marker order"
+  grep -qxF 'To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.' "$TMP/r3.err" \
+    && ck ok ok "unfree marker: hint names the knob and the config path" || ck "$(cat "$TMP/r3.err")" hint "unfree hint"
+  ck "$(find "$TMP/td.long" -mindepth 1 | wc -l | tr -d ' ')" 0 "long block: temp file removed after the excerpt"
+  r3 "$TMP/td.short" "$TMP/err.short"
+  ck "$(cat "$TMP/r3.rc")" 1 "short block: nix's rc still returned"
+  grep -qxF "  error: getting status of '/nix/store/missing-bws': No such file or directory" "$TMP/r3.err" \
+    && ck ok ok "short block: excerpt printed" || ck "$(cat "$TMP/r3.err")" excerpt "short excerpt"
+  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "short block: no omission marker under the cap"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3.err")" 0 "short block: no unfree hint for a different failure"
+  ck "$(find "$TMP/td.short" -mindepth 1 | wc -l | tr -d ' ')" 0 "short block: temp file removed"
+  r3 "$TMP/td.other" "$TMP/err.other"
+  ck "$(cat "$TMP/r3.rc")" 1 "other failure: nix's rc still returned"
+  grep -qxF "  error: flake 'nixpkgs' does not provide attribute 'packages.x86_64-linux.not-found'" "$TMP/r3.err" \
+    && ck ok ok "other failure: excerpt printed" || ck "$(cat "$TMP/r3.err")" excerpt "other excerpt"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3.err")" 0 "other failure: no unfree hint"
+  ck "$(find "$TMP/td.other" -mindepth 1 | wc -l | tr -d ' ')" 0 "other failure: temp file removed"
+
+  cat > "$TMP/err.twoblock" <<'NIXERR'
+error: transient early failure that must not be shown
+retrying once
+error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+final detail one
+NIXERR
+  r3 "$TMP/td.twoblock" "$TMP/err.twoblock"
+  ck "$(cat "$TMP/r3.rc")" 1 "two error blocks: nix's rc still returned"
+  grep -qxF "  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')" "$TMP/r3.err" \
+    && ck ok ok "final reason printed verbatim (the anchor row below is the killer)" || ck "$(cat "$TMP/r3.err")" last-anchor "last-block reason"
+  ck "$(grep -c 'transient early failure' "$TMP/r3.err")" 0 "an earlier error: block is never shown (red on a first-anchor mutant)"
+
+  cat > "$TMP/err.twelve" <<'NIXERR'
+error: boundary reason
+b 02
+b 03
+b 04
+b 05
+b 06
+b 07
+b 08
+b 09
+b 10
+b 11
+b 12
+NIXERR
+  r3 "$TMP/td.twelve" "$TMP/err.twelve"
+  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "exactly 12 non-blank lines: no omission marker"
+  grep -qxF '  b 12' "$TMP/r3.err" \
+    && ck ok ok "exactly 12: the last line is shown" || ck "$(cat "$TMP/r3.err")" twelve "twelfth line shown"
+
+  cat > "$TMP/err.blank" <<'NIXERR'
+error: blank line in the block
+b 02
+b 03
+
+b 05
+b 06
+b 07
+b 08
+b 09
+b 10
+b 11
+b 12
+b 13
+b 14
+NIXERR
+  r3 "$TMP/td.blank" "$TMP/err.blank"
+  ck "$(grep -Ec '^  (error: blank line in the block|b [0-9]+)$' "$TMP/r3.err")" 12 "blank line inside the block is skipped, not printed"
+  grep -qxF '  ... 1 later lines omitted ...' "$TMP/r3.err" \
+    && ck ok ok "blank line does not count toward the cap (13 non-blank -> one omitted)" || ck "$(cat "$TMP/r3.err")" blank-cap "blank cap"
+
+  cat > "$TMP/err.noanchor" <<'NIXERR'
+warning: only chatter here
+fatal: a failure with no error: line
+NIXERR
+  r3 "$TMP/td.noanchor" "$TMP/err.noanchor"
+  ck "$(cat "$TMP/r3.rc")" 1 "no anchor: nix's rc still returned"
+  ck "$(wc -c < "$TMP/r3.err" | tr -d ' ')" 0 "no anchor: nothing is dumped (red if the anchor guard is dropped)"
+
+  r3on(){ local td="$1" f="$2"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+        NIXPM_ALLOW_UNFREE=true TMPDIR="$td" NIXPM_TEST_UPGRADE_FAIL=1 NIXPM_TEST_UPGRADE_FAIL_OUT="$f" \
+          PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+          >"$TMP/r3o.out" 2>"$TMP/r3o.err"
+        echo "$?" > "$TMP/r3.rc"; }
+  r3on "$TMP/td.on" "$TMP/err.long"
+  grep -qF 'has an unfree license' "$TMP/r3o.err" \
+    && ck ok ok "knob on + unfree failure: the reason is still shown" || ck "$(cat "$TMP/r3o.err")" on-reason "knob-on reason"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3o.err")" 0 "knob already on: the hint is suppressed (it would name a set knob)"
+  r3ok(){ local td="$1"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+          TMPDIR="$td" NIXPM_TEST_UPGRADE_OUT="$TMP/up.out" \
+            PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+            >"$TMP/r3s.out" 2>"$TMP/r3s.err"
+          echo "$?" > "$TMP/r3.rc"; }
+  r3ok "$TMP/td.ok"
+  ck "$(cat "$TMP/r3.rc")" 0 "success: rc=0"
+  ck "$(wc -c < "$TMP/r3s.out" | tr -d ' ')" 0 "success: no stdout"
+  ck "$(wc -c < "$TMP/r3s.err" | tr -d ' ')" 0 "success: zero new stderr lines"
+  ck "$(grep -c 'upgrading' "$TMP/r3.sum")" 2 "success: summary capture unchanged"
+  ck "$(find "$TMP/td.ok" -mindepth 1 | wc -l | tr -d ' ')" 0 "success: temp file removed"
+
 
 ) 2>/dev/null
 
@@ -433,6 +640,101 @@ printf '%s' "$r" | grep -q 'no flake source' && ck "$r" "no-targeted-path-note" 
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 run "$V2P" upgrade hello 2>&1)"; rc=$?
 ck "$rc" 7 "targeted upgrade failure rc=nix's rc (7)"
 printf '%s' "$r" | grep -q "upgrade failed (exit 7).*hello" && ck ok ok "targeted failure names the package and the rc" || ck "$r" "warn-pkg" "targeted failure warning"
+
+step "issue #17: NIXPM_ALLOW_UNFREE per call site (install, upgrade --all, targeted)"
+NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
+# The install default-off case is also the unset/default path: the suite
+# unsets NIXPM_ALLOW_UNFREE at the top and the script materialises false.
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "install default-off rc=0"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
+  && ck ok ok "install knob off: exact full argv (no --impure)" || ck "$(cat "$TMP/log")" off-line "install knob-off argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "install knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=true NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "install knob on rc=0"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" \
+  && ck ok ok "install knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "install knob-on argv"
+grep -A1 -xF "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "install knob on: the install call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "install knob-on env"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all default-off rc=0"
+grep -qx "$NIXPREFIX profile upgrade --all" "$TMP/log" \
+  && ck ok ok "upgrade-all knob off: exact full argv (no --impure)" || ck "$(cat "$TMP/log")" off-line "upgrade-all knob-off argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "upgrade-all knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=1 NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all knob on rc=0"
+grep -qx "$NIXPREFIX profile upgrade --all --impure" "$TMP/log" \
+  && ck ok ok "upgrade-all knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "upgrade-all knob-on argv"
+grep -A1 -xF "$NIXPREFIX profile upgrade --all --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "upgrade-all knob on: the upgrade call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "upgrade-all knob-on env"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade default-off rc=0"
+grep -qx "$NIXPREFIX profile upgrade 9223372036854775807" "$TMP/log" \
+  && ck ok ok "targeted knob off: exact full argv (no --impure)" || ck "$(cat "$TMP/log")" off-line "targeted knob-off argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "targeted knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=yes NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted knob on rc=0"
+grep -qx "$NIXPREFIX profile upgrade 9223372036854775807 --impure" "$TMP/log" \
+  && ck ok ok "targeted knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "targeted knob-on argv"
+grep -A1 -xF "$NIXPREFIX profile upgrade 9223372036854775807 --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "targeted knob on: the upgrade call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "targeted knob-on env"
+
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=tru NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all tru: rc=0"
+ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+  "upgrade-all tru: one visible warning (N1: was swallowed by the captured stderr)"
+ck "$(grep -c -- '--impure' "$TMP/log")" 0 "upgrade-all tru: no --impure in any nix call"
+r="$(run "$NONIXPATH" help 2>&1)"
+printf '%s\n' "$r" | grep -q 'NIXPM_ALLOW_UNFREE' \
+  && ck ok ok "help Configuration block lists the unfree knob" || ck miss ok "help unfree knob"
+
+step "issue #17: NIXPM_ALLOW_UNFREE grammar through the CLI"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=tru NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello neovim 2>&1)"; rc=$?
+ck "$rc" 0 "tru: treated as off, installs succeed"
+ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+  "tru: exactly one warning naming the bad value, even across two packages"
+printf '%s\n' "$r" | awk '/not recognised/{w=NR} /Installing hello/{i=NR} END { exit !(w && i && w<i) }' \
+  && ck ok ok "tru: the warning precedes the first install (pins the hoisted install-entry call)" \
+  || ck "$r" "warn-order" "warning order vs install"
+ck "$(grep -c 'profile install' "$TMP/log")" 2 "tru: the second package still installed after the warning"
+ck "$(grep -c -- '--impure' "$TMP/log")" 0 "tru: no nix call got --impure"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
+  && grep -qx "$NIXPREFIX profile install nixpkgs#neovim" "$TMP/log" \
+  && ck ok ok "tru: both installs used the exact off argv" || ck "$(cat "$TMP/log")" off-lines "tru install argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "tru: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=YES NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello neovim 2>&1)"; rc=$?
+ck "$rc" 0 "YES: installs succeed"
+ck "$(printf '%s\n' "$r" | grep -c 'not recognised')" 0 "YES: no warning"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" \
+  && grep -qx "$NIXPREFIX profile install nixpkgs#neovim --impure" "$TMP/log" \
+  && ck ok ok "YES: both installs appended --impure" || ck "$(cat "$TMP/log")" on-lines "YES install argv"
+grep -A1 -xF "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && grep -A1 -xF "$NIXPREFIX profile install nixpkgs#neovim --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "YES: every install call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "YES install env"
+for v in '' false no 0 off; do
+  : > "$TMP/log"
+  r="$(NIXPM_ALLOW_UNFREE="$v" NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+  ck "$rc" 0 "value '${v:-<empty>}': rc=0"
+  ck "$(printf '%s\n' "$r" | grep -c 'not recognised')" 0 "value '${v:-<empty>}': silent off"
+  grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
+    && ck ok ok "value '${v:-<empty>}': exact off argv" || ck "$(cat "$TMP/log")" off-line "value '${v:-<empty>}' argv"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+    "value '${v:-<empty>}': no allow var reached nix"
+done
+
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" info nosuchpkg 2>&1)"; rc=$?

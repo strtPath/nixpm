@@ -44,6 +44,9 @@ NIXPM_CONFIG="${XDG_CONFIG_HOME}/nixpm/config"
 NIXPM_NIXPKGS="${NIXPM_NIXPKGS:-nixpkgs}"
 # true|false|auto  (auto=restart only if a supported DE/WM is detected)
 NIXPM_RESTART_MENU="${NIXPM_RESTART_MENU:-auto}"
+# true|1|yes = instantiate packages with NIXPKGS_ALLOW_UNFREE=1 --impure;
+# false|no|0|off = leave nix's licence policy alone (default).
+: "${NIXPM_ALLOW_UNFREE:=false}"
 : "${NIXPM_SEARCH_CACHE_DIR:="${XDG_CACHE_HOME:-$HOME/.cache}/nixpm"}"
 : "${NIXPM_SEARCH_TTL:=86400}"   # seconds an index may be reused before rebuild
 : "${NIXPM_SEARCH_WORKERS:=4}"   # eval workers (no-op on upstream nix, honoured by Determinate Nix)
@@ -176,6 +179,39 @@ _post_install_reload() {
 _nix_x() {
   nix --extra-experimental-features nix-command \
       --extra-experimental-features flakes "$@"
+}
+
+# _nix_x for the verbs that force a derivation: install, upgrade, upgrade
+# --all and the upgrade dry run. With NIXPM_ALLOW_UNFREE on, the licence
+# assert sees NIXPKGS_ALLOW_UNFREE=1 and impure eval re-reads the user's
+# nixpkgs config; --impure must trail the subcommand (nix 2.36 rejects it
+# among the leading feature flags). Everything else (search, eval, profile
+# list, registry pin) only reads attributes/meta, which pure eval already
+# allows — do not route them here.
+
+# D2's recognition check, hoisted out of the helper so the warn is visible
+# before any caller redirects stderr: three of the four call sites run inside
+# _upgrade_run_v2, which captures stderr and prints only the last error block.
+# Verb entries call this first; _nix_x_unfree calls it on its off path so a
+# direct caller still warns once.
+_nix_unfree_check() {
+  local v="${NIXPM_ALLOW_UNFREE,,}"
+  [[ -z "$v" || "$v" =~ ^(1|true|yes|0|false|no|off)$ ]] && return 0
+  [[ -n "${_NIXPM_UNFREE_WARNED:-}" ]] && return 0
+  warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
+  _NIXPM_UNFREE_WARNED=1
+}
+
+_nix_x_unfree() {
+  local v="${NIXPM_ALLOW_UNFREE,,}"
+  if [[ "$v" =~ ^(1|true|yes)$ ]]; then
+    NIXPKGS_ALLOW_UNFREE=1 _nix_x "$@" --impure
+  elif [[ -z "$v" || "$v" =~ ^(0|false|no|off)$ ]]; then
+    _nix_x "$@"
+  else
+    _nix_unfree_check
+    _nix_x "$@"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -692,17 +728,45 @@ _update_index_v2() {
 _upgrade_run_v2() {
   local sumfile="$1"
   shift
-  local errfile rc=0
+  local errfile rc=0 uv
   errfile="$(mktemp)" || die "Failed to create a temporary file."
   # `|| rc=$?`: a bare call aborts under set -e at the assignment and skips
   # the summary and the cleanup (review H2).
   "$@" 2>"$errfile" >/dev/null || rc=$?
   grep -E "^upgrading " "$errfile" >> "$sumfile" || true
+  if [[ "$rc" -ne 0 ]]; then
+    # nix puts its human reason at the END of stderr: fetch chatter first,
+    # then the final `error:` block. Anchor on the last error: line and cut
+    # from the block's HEAD — the reason IS that line, so a tail slice would
+    # delete it. The omitted tail is nix's boilerplate.
+    awk '
+      { line[NR] = $0 }
+      /^[[:space:]]*error:/ { anchor = NR }
+      END {
+        if (!anchor) exit 0
+        n = 0
+        for (i = anchor; i <= NR; i++) {
+          if (line[i] ~ /^[[:space:]]*$/) continue
+          n++
+          if (n <= 12) printf "  %s\n", line[i]
+        }
+        if (n > 12) printf "  ... %d later lines omitted ...\n", n - 12
+      }' "$errfile" >&2
+    if grep -qF 'has an unfree license' "$errfile"; then
+      # Already on: the remaining trip is config.nix (allowUnfree=false, or a
+      # predicate that excludes this package), so naming the knob would mislead.
+      uv="${NIXPM_ALLOW_UNFREE,,}"
+      if [[ ! "$uv" =~ ^(1|true|yes)$ ]]; then
+        printf '%s\n' 'To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.' >&2
+      fi
+    fi
+  fi
   rm -f "$errfile"
   return "$rc"
 }
 
 _preview_updates_v2() {
+  _nix_unfree_check
   _full_eval_gate "the upgrade preview (re-fetches every flake-sourced entry)" upgrade \
       || { info "Skipped the update preview on low memory. Run 'nixpm upgrade' manually when ready."; return 0; }
   _require_jq
@@ -711,7 +775,7 @@ _preview_updates_v2() {
   sumfile="$(mktemp)" || die "Failed to create a temporary file."
   # --dry-run is load-bearing (R4): without it the "preview" applies the
   # upgrades and then tells the user to run nixpm upgrade.
-  _upgrade_run_v2 "$sumfile" _nix_x profile upgrade --all --dry-run || rc=$?
+  _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade --all --dry-run || rc=$?
   summary="$(_v2_upgrade_summary "$sumfile")"
   rm -f "$sumfile"
   if [[ "$rc" -ne 0 ]]; then
@@ -736,6 +800,7 @@ _preview_updates_v2() {
 }
 
 _install_v2() {
+  _nix_unfree_check
   _require_jq
   local pkg json
   for pkg in "$@"; do
@@ -748,7 +813,7 @@ _install_v2() {
       info "'${pkg}' has no flake source; the flake version will collide with it — remove the old element first: nixpm remove ${pkg} && nixpm install ${pkg}"
     fi
     out "Installing ${pkg}..."
-    if ! _nix_x profile install "${NIXPM_NIXPKGS}#${pkg}"; then
+    if ! _nix_x_unfree profile install "${NIXPM_NIXPKGS}#${pkg}"; then
       die "Install failed for '${pkg}'. If it is not in the default package set, try a fully qualified attribute path (e.g. python3Packages.requests)."
     fi
   done
@@ -908,6 +973,7 @@ _apps_v2() {
 }
 
 _upgrade_v2() {
+  _nix_unfree_check
   _require_valid_nixpkgs_ref
   _require_jq
   if [[ $# -eq 0 ]]; then
@@ -924,7 +990,7 @@ _upgrade_v2() {
 
   if [[ $# -eq 0 ]]; then
     out "Upgrading all installed packages..."
-    _upgrade_run_v2 "$sumfile" _nix_x profile upgrade --all || {
+    _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade --all || {
       rc=$?
       warn "nix profile upgrade failed (exit $rc) — no upgrades were confirmed."
       rm -f "$sumfile"
@@ -948,7 +1014,7 @@ _upgrade_v2() {
       fi
       key="$keys"
       out "Upgrading ${pkg}..."
-      _upgrade_run_v2 "$sumfile" _nix_x profile upgrade "$key" || {
+      _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade "$key" || {
         rc=$?
         warn "nix profile upgrade failed (exit $rc) for '${pkg}'."
         rm -f "$sumfile"
@@ -1623,6 +1689,8 @@ ${C_B}Commands:${C_RST}
 ${C_B}Configuration:${C_RST} ~/.config/nixpm/config (bash-sourced)
   NIXPM_NIXPKGS="nixpkgs"       # Nix attribute path (or channel name)
   NIXPM_RESTART_MENU="auto"     # true | false | auto
+  NIXPM_ALLOW_UNFREE="false"    # v2: allow unfree packages (true|1|yes;
+                                # false|no|0|off = off)
   NIXPM_SEARCH_CACHE_DIR=...    # Dir for the local search index (default: ~/.cache/nixpm)
   NIXPM_SEARCH_TTL=86400        # Seconds before an index is rebuilt on search
   NIXPM_SEARCH_WORKERS=4        # Eval workers on cold index build (upstream nix
