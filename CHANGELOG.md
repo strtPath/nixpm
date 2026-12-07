@@ -30,6 +30,13 @@ keeps working on machines where `nix-env` and `nix-channel` are deprecated
   longest one. Elements that only have a numeric profile index show `?`, and
   `apps` lists one line per launcher — no more 5-entry cap — naming the
   owning package when two desktop ids share a short name (issue #18).
+- Profiles holding an unfree package no longer wedge `update`/`upgrade`:
+  `NIXPM_ALLOW_UNFREE=true` (or `1`/`yes`) runs the four instantiating nix
+  calls with `NIXPKGS_ALLOW_UNFREE=1 … --impure`, which keeps the nixpkgs
+  pin intact but lets nix's licence assert pass (issue #17). A failed
+  upgrade now prints the tail block of nix's stderr — anchored on its last
+  `error:` line, capped at 12 lines — instead of discarding it, and when
+  the failure is the unfree assert it names the knob and the config file.
 
 ## v0.3.1
 
