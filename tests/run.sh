@@ -149,16 +149,17 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
     && ck ok ok "6144 MiB is ~6GiB (kills +1024, /1024+1 and decimal-divisor spellings)" \
     || ck "$(cat "$TMP/g4.out")" ceil-boundary "ceil boundary"
   # A single sample cannot separate ceil(need/1024) from (need+b)/1024 for an
-  # arbitrary b. Residues 0/1/512/1023 do: r=0 is an exact multiple, r=1 trips
-  # b<0, r=512 trips b>=512, r=1023 trips any b>0. Oracle: smallest k with
-  # k*1024 >= need, computed by a loop, not by the +1023 trick.
+  # arbitrary b. Residues 0/1/512/1023 pin it: their pass-regions intersect
+  # only at b=1023 (r=0 kills b>=1024 and b<0, r=1 kills b<=1022, r=512 kills
+  # b<=511, r=1023 kills b=0 and b>=1025), so all four rows are load-bearing.
+  # Oracle: smallest k with k*1024 >= need, by a loop, not the +1023 trick.
   printf 'MemTotal: 1024000 kB\n' > "$TMP/mi_low"
   bad=""
   for r in 0 1 512 1023; do
     need=$((6144 + r)); k=0
     while (( k * 1024 < need )); do k=$((k + 1)); done
     out="$(NIXPM_MIN_INDEX_MEM_MB="$need" NIXPM_MEMINFO_FILE="$TMP/mi_low" _full_eval_gate 'x' 2>&1)"
-    printf '%s\n' "$out" | grep -q "needs ~${k}GiB of memory" || bad="$bad r=${r}(want ${k})"
+    printf '%s\n' "$out" | grep -q "needs ~${k}GiB of memory" || bad="${bad:+$bad }r=${r}(want ${k})"
   done
   ck "$bad" "" "ceil pinned at residues 0/1/512/1023 (independent oracle)"
   grep -q 'install <name>' "$TMP/g.out" && ck ok ok "search hint owned by gate" || ck miss ok "gate hint"
