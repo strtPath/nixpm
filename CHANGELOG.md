@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.2
+
+- The v2 upgrade preview and summary show package versions instead of nixpkgs
+  revs: `age: 1.3.2 -> 1.4.0`. Packages that are rebuilt at the same version
+  collapse into one `N package(s) rebuilt with no version change.` line, so a
+  snapshot refresh no longer buries the rows that actually moved (issue #29).
+- The version row falls back to the rev row whenever the eval fails or nix
+  prints a line nixpm cannot parse, and the run says how many lines it could
+  not summarise instead of guessing.
+
 ## v0.4.1
 
 - `update` on the v2 backend now actually advances the nixpkgs pin. On nix
