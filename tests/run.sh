@@ -1149,7 +1149,7 @@ ck "$rc" 0 "v1 apps golden rc=0"
 ck "$r" "$(printf '%s\n' '==> Installed packages with .desktop files:' 'v1pkg-1.0' '  geany.desktop')" "v1 apps output is byte-identical"
 
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP1" NIXPM_TEST_CHANNEL_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
+r="$( cd "$TMP" && NIXPM_PROFILE_DIR="$VP1" NIXPM_TEST_CHANNEL_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
 ck "$rc" 1 "v1 update exits nonzero when the channel refresh fails (no silent 0)"
 printf '%s' "$r" | grep -q 'nix-channel --update failed' && ck ok ok "v1 update names the failed channel refresh" || ck "$r" "msg" "v1 update failure message"
 

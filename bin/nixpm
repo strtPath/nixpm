@@ -784,7 +784,7 @@ _update_index_v2() {
   # A locked *global* entry can still produce the 2.31 marker; clear and
   # retry the pin ONCE.
   if grep -qF "don't know how to set branch/tag name of input" "$pin_err"; then
-    warn "pinning '${NIXPM_NIXPKGS}' hit a stale locked entry — removing '${NIXPM_NIXPKGS}' and retrying the pin once."
+    warn "pinning '${NIXPM_NIXPKGS}' hit a stale locked entry — clearing 'nixpkgs' and retrying the pin once."
     _nix_x registry remove nixpkgs 2>/dev/null || true
     if _nix_x registry pin "$NIXPM_NIXPKGS" 2>/dev/null; then
       rm -f "$pin_err" "$backup"
