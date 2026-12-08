@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.1
+
+- `update` on the v2 backend now actually advances the nixpkgs pin. On nix
+  2.36, `nix registry pin` against an entry that was already a locked tarball
+  was a silent no-op: it rewrote the same snapshot and exited 0. nixpm clears
+  the user entry first (keeping a full-registry backup and restoring it if the
+  refresh fails), so the indirect ref resolves again. A locked base `nixpkgs`
+  is cleared too when pinning `nixpkgs/<branch>` (issue #26).
+- `update` exits nonzero when the refresh fails. It used to return 0 and offer
+  an upgrade preview against the old snapshot.
+- `generations` labels the channels profile as legacy on the v2 backend, which
+  never updates it.
+
 ## v0.4.0
 
 nixpm learned to read and write the modern `nix profile` backend, so it

@@ -32,7 +32,7 @@ fi
 # ---------------------------------------------------------------------------
 # Hardcoded globals (override via config or env)
 # ---------------------------------------------------------------------------
-readonly NIXPM_VERSION="0.4.0"
+readonly NIXPM_VERSION="0.4.1"
 
 # ---------------------------------------------------------------------------
 # Configuration (sourced from file, optional)
@@ -679,41 +679,99 @@ _v2_path_element_note() {
 # v2 backend: verbs
 # ---------------------------------------------------------------------------
 
+# Print the user registry's locked target for an indirect ref (`nixpkgs`),
+# or nothing when the user registry has no entry for it.
+_registry_user_url() {
+  local ref="$1" scope from url
+  while read -r scope from url; do
+    if [[ "$scope" == user && "$from" == "flake:$ref" ]]; then
+      printf '%s\n' "$url"
+      return 0
+    fi
+  done < <(_nix_x registry list 2>/dev/null)
+  return 0
+}
+
+_user_registry_file() {
+  printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/nix/registry.json"
+}
+
 _update_index_v2() {
   _require_valid_nixpkgs_ref
   # v2 refresh = re-resolve the indirect ref and pin it in the user
-  # registry (verified: `nix registry pin nixpkgs` writes a tarball lock
-  # entry). No nix-channel on this path: the pin IS the snapshot.
-  local pin_err rc
+  # registry. No nix-channel on this path: the pin IS the snapshot.
+  #
+  # A pin that is already a final lock shadows the indirect ref: on nix
+  # 2.36 `nix registry pin nixpkgs` re-writes the same locked tarball and
+  # exits 0 without re-resolving, so an update on an already-pinned box
+  # silently keeps the old snapshot (verified live). Clear the user entry
+  # first so the global mapping resolves again, then pin; put the whole
+  # registry file back if the refresh fails.
+  local pin_err rc backup exact base_old
   pin_err="$(mktemp)" || die "Failed to create a temporary file."
+  backup=""
+  exact="$(_registry_user_url "$NIXPM_NIXPKGS")"
+  base_old=""
+  if [[ "$NIXPM_NIXPKGS" != "nixpkgs" ]]; then
+    # A locked `flake:nixpkgs` entry also shadows `nixpkgs/<branch>`: nix
+    # resolves the branch through it and fails with the 2.31 marker.
+    base_old="$(_registry_user_url nixpkgs)"
+  fi
+  if [[ -n "$exact" || -n "$base_old" ]]; then
+    backup="$(mktemp)" || die "Failed to create a temporary file."
+    if ! cp "$(_user_registry_file)" "$backup" 2>/dev/null; then
+      rm -f "$pin_err" "$backup"
+      die "Could not back up $(_user_registry_file) before refreshing the pin."
+    fi
+    if [[ -n "$exact" ]] && ! _nix_x registry remove "$NIXPM_NIXPKGS" >/dev/null 2>&1; then
+      rm -f "$pin_err" "$backup"
+      err "Could not clear the existing '${NIXPM_NIXPKGS}' pin — refusing to run a pin that would silently keep it."
+      return 1
+    fi
+    if [[ -n "$base_old" ]] && ! _nix_x registry remove nixpkgs >/dev/null 2>&1; then
+      rm -f "$pin_err" "$backup"
+      err "Could not clear the existing 'nixpkgs' pin — refusing to run a pin that would silently keep it."
+      return 1
+    fi
+  fi
   if _nix_x registry pin "$NIXPM_NIXPKGS" 2>"$pin_err"; then
-    rm -f "$pin_err"
+    rm -f "$pin_err" "$backup"
     _mark_channel_updated
     return 0
   else
     # `rc=$?` outside the if reads 0 (an if with no branch taken succeeds).
     rc=$?
   fi
-  # A bare `nixpkgs` pin from an earlier run locks the indirect input,
-  # and a locked tarball entry refuses to branch later. The stderr
-  # marker string is verified against nix 2.31; clear the entry and
-  # retry the pin ONCE.
+  # A locked *global* entry can still produce nix 2.31's marker; clear and
+  # retry the pin ONCE (kept from the 2.31 behaviour).
   if grep -qF "don't know how to set branch/tag name of input" "$pin_err"; then
-    warn "pinning '${NIXPM_NIXPKGS}' hit a stale locked entry — removing 'nixpkgs' and retrying the pin once."
-    _nix_x registry remove nixpkgs 2>/dev/null || true
+    warn "pinning '${NIXPM_NIXPKGS}' hit a stale locked entry — removing '${NIXPM_NIXPKGS}' and retrying the pin once."
+    _nix_x registry remove "$NIXPM_NIXPKGS" 2>/dev/null || true
     if _nix_x registry pin "$NIXPM_NIXPKGS" 2>/dev/null; then
-      rm -f "$pin_err"
+      rm -f "$pin_err" "$backup"
       _mark_channel_updated
       return 0
     fi
     rm -f "$pin_err"
+    if [[ -n "$backup" ]]; then
+      cp "$backup" "$(_user_registry_file)" 2>/dev/null && rm -f "$backup"
+    fi
     err "Could not pin '${NIXPM_NIXPKGS}' even after removing the stale entry. Check 'nix registry list' for leftovers, or set NIXPM_NIXPKGS to an unlocked ref, then re-run 'nixpm update'."
     return 1
   fi
-  # Any other pin failure (offline is the common one): leave the previous
-  # pin in place so cmd_upgrade's "continuing with the existing snapshot"
-  # path keeps reading sensibly — the snapshot is a pin on v2.
-  err "nix registry pin '${NIXPM_NIXPKGS}' failed; the existing pin (if any) was left in place."
+  # Any other pin failure (offline is the common one): restore the previous
+  # registry so cmd_upgrade's "continuing with the existing snapshot" keeps
+  # reading sensibly — the snapshot is a pin on v2.
+  if [[ -n "$backup" ]]; then
+    if cp "$backup" "$(_user_registry_file)" 2>/dev/null; then
+      rm -f "$backup"
+      err "nix registry pin '${NIXPM_NIXPKGS}' failed; the previous pin was restored."
+    else
+      err "nix registry pin '${NIXPM_NIXPKGS}' failed, and the previous pin could not be restored — re-run 'nixpm update' when the network is back."
+    fi
+  else
+    err "nix registry pin '${NIXPM_NIXPKGS}' failed; no pin was written."
+  fi
   if [[ -s "$pin_err" ]]; then
     head -n 2 "$pin_err" | sed 's/^/  /' >&2
   fi
@@ -1259,15 +1317,18 @@ _update_index() {
 }
 
 cmd_update() {
+  local rc=0
   if [[ "$(_backend)" == "v2" ]]; then
-    if _update_index_v2; then
-      _offer_update_preview
-    fi
-    return
+    _update_index_v2 || rc=$?
+  else
+    _update_index || rc=$?
   fi
-  if _update_index; then
+  # A refresh that failed (offline, bad ref, stale lock) must be visible to
+  # scripts: exit nonzero instead of offering a preview against the old set.
+  if [[ $rc -eq 0 ]]; then
     _offer_update_preview
   fi
+  return "$rc"
 }
 
 # After a fresh channel update, offer to preview which installed packages can be
@@ -1550,7 +1611,11 @@ cmd_generations() {
   dir="$(_profile_dir)"
   [[ -d "$dir" ]] || die "No Nix profile generations found (nothing installed yet?)."
 
-  out "Channels profile — what each nixpkgs snapshot keeps in the store:"
+  if [[ "$(_backend)" == "v2" ]]; then
+    out "Channels profile — legacy nix-channel snapshots; the nix profile backend never updates these:"
+  else
+    out "Channels profile — what each nixpkgs snapshot keeps in the store:"
+  fi
   printf '  %-4s %-19s  %12s\n' "#" "created" "closure size"
   _print_generations channels
 

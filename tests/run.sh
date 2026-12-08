@@ -50,6 +50,11 @@ if [[ -n "\${NIXPM_TEST_PLIST_FAIL:-}" && "\$*" == *"profile list --json"* ]]; t
 fi
 if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
 if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
+if [[ -n "\${NIXPM_TEST_REGISTRY:-}" && "\$*" == *"registry list"* ]]; then cat "\$NIXPM_TEST_REGISTRY"; exit 0; fi
+if [[ -n "\${NIXPM_TEST_PIN_HARD_FAIL:-}" && "\$*" == *"registry pin"* ]]; then
+  echo "error: simulated network failure" >&2
+  exit 1
+fi
 if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM_TEST_PIN_FAIL" ]]; then
   echo "error: don't know how to set branch/tag name of input 'nixpkgs' in mode 'tarball'" >&2
   exit 1
@@ -611,6 +616,38 @@ ck "$rc" 0 "branch-pin retry recovers (rc=0)"
 awk '/registry remove nixpkgs/{r=NR} /registry pin nixpkgs\/nixos-24\.05/{p=NR} END{exit !(r && p && p>r)}' "$TMP/log" \
   && ck ok ok "log: registry remove then SECOND pin of the branch ref" || ck "$(cat "$TMP/log")" "remove<pin" "retry ordering"
 printf '%s' "$r" | grep -q 'stale locked entry' && ck ok ok "warning names what happened" || ck "$r" "warn" "retry warning"
+
+# nix 2.36 makes `registry pin` a silent no-op when the ref is already a
+# final lock: it rewrites the same tarball and exits 0, so an update on a
+# pinned box would never move. The fix clears the user entry first; this
+# fixture proves the remove happens between the list and the pin.
+printf 'user   flake:nixpkgs https://releases.example/old.tar.zst\n' > "$TMP/reg"
+mkdir -p "$H/.config/nix"; printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "v2 update with an existing pin rc=0"
+awk '/registry list/{l=NR} /registry remove nixpkgs/{rm=NR} /registry pin nixpkgs/{p=NR} END{exit !(l && rm && p && rm>l && p>rm)}' "$TMP/log" \
+  && ck ok ok "existing pin cleared before the re-pin (2.36 silent-no-op guard)" \
+  || ck "$(cat "$TMP/log")" "list<remove<pin" "pin refresh ordering"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "branch ref update with a locked base pin rc=0"
+awk '/registry remove nixpkgs$/{rm=NR} /registry pin nixpkgs\/nixos-24\.05/{p=NR} END{exit !(rm && p && p>rm)}' "$TMP/log" \
+  && ck ok ok "branch ref clears the locked base entry before pinning" \
+  || ck "$(cat "$TMP/log")" "base-remove<pin" "branch preclear ordering"
+
+mkdir -p "$H/.config/nix"; printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg" NIXPM_TEST_PIN_HARD_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "failed refresh (offline) rc=1"
+printf '%s' "$r" | grep -q 'the previous pin was restored' && ck ok ok "failure says the previous pin was restored" || ck "$r" "restored" "restore message"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "registry file restored byte-for-byte on pin failure"
+
+ln -sf "$TMP/v2store/xyz-profile" "$VP/channels-1-link"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" generations 2>&1)"; rc=$?
+ck "$rc" 0 "v2 generations rc=0"
+printf '%s' "$r" | grep -q 'legacy nix-channel snapshots' && ck ok ok "v2 generations labels the channels profile as legacy" || ck "$r" "legacy" "channels label"
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" update 2>&1)"; rc=$?
