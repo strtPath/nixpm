@@ -148,10 +148,12 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   grep -qF 'needs ~6GiB of memory (found 5859MiB)' "$TMP/g4.out" \
     && ck ok ok "6144 MiB is ~6GiB (kills +1024, /1024+1 and decimal-divisor spellings)" \
     || ck "$(cat "$TMP/g4.out")" ceil-boundary "ceil boundary"
-  # A single sample cannot separate ceil(need/1024) from (need+b)/1024 for an
-  # arbitrary b. Residues 0/1/512/1023 pin it: their pass-regions intersect
-  # only at b=1023 (r=0 kills b>=1024 and b<0, r=1 kills b<=1022, r=512 kills
-  # b<=511, r=1023 kills b=0 and b>=1025), so all four rows are load-bearing.
+  # A single sample cannot separate ceil(need/1024) from (need+b)/1024 for
+  # an arbitrary b. r=0 and r=1 already pin it: r=0 (need=6144) passes only
+  # b in [0,1023], r=1 (need=6145) only b in [1023,2046], so the two meet at
+  # b=1023 alone. r=0 is the only row that kills b=1024 (the +1024 nudge);
+  # r=1 the only one that kills b in [512,1022]. r=512/r=1023 are cheap
+  # extra samples; the discrimination rests on r=0 and r=1.
   # Oracle: smallest k with k*1024 >= need, by a loop, not the +1023 trick.
   printf 'MemTotal: 1024000 kB\n' > "$TMP/mi_low"
   bad=""
