@@ -10,6 +10,9 @@
   is cleared too when pinning `nixpkgs/<branch>` (issue #26).
 - `update` exits nonzero when the refresh fails. It used to return 0 and offer
   an upgrade preview against the old snapshot.
+- `update` warns before replacing a pin that is not a NixOS channel snapshot
+  (a fork or a `path:` checkout), since a successful refresh commits the
+  registry to the channel.
 - `generations` labels the channels profile as legacy on the v2 backend, which
   never updates it.
 

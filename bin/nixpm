@@ -680,20 +680,39 @@ _v2_path_element_note() {
 # ---------------------------------------------------------------------------
 
 # Print the user registry's locked target for an indirect ref (`nixpkgs`),
-# or nothing when the user registry has no entry for it.
+# or nothing when the user registry has no entry for it. Returns nonzero when
+# the registry cannot be read: "unreadable" must not pass for "empty".
 _registry_user_url() {
-  local ref="$1" scope from url
+  local ref="$1" listing scope from url
+  listing="$(_nix_x registry list 2>/dev/null)" || return 1
   while read -r scope from url; do
     if [[ "$scope" == user && "$from" == "flake:$ref" ]]; then
       printf '%s\n' "$url"
       return 0
     fi
-  done < <(_nix_x registry list 2>/dev/null)
+  done <<< "$listing"
   return 0
 }
 
 _user_registry_file() {
   printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/nix/registry.json"
+}
+
+# Put a backed-up registry file back, atomically (same-dir temp + rename):
+# a crash mid-copy must not leave half a JSON document behind. Keeps and
+# names the backup when the restore itself fails.
+_restore_registry() {
+  local backup="$1" target tmp
+  [[ -n "$backup" ]] || return 0
+  target="$(_user_registry_file)"
+  tmp="${target}.nixpm-restore.$$"
+  if cp "$backup" "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null; then
+    rm -f "$backup"
+    return 0
+  fi
+  rm -f "$tmp"
+  err "could not restore ${target}; the backup is kept at ${backup}"
+  return 1
 }
 
 _update_index_v2() {
@@ -706,33 +725,53 @@ _update_index_v2() {
   # exits 0 without re-resolving, so an update on an already-pinned box
   # silently keeps the old snapshot (verified live). Clear the user entry
   # first so the global mapping resolves again, then pin; put the whole
-  # registry file back if the refresh fails.
-  local pin_err rc backup exact base_old
+  # registry file back if anything fails after that point.
+  #
+  # The 2.31 marker retry below is not this guard: 2.36 reports the same
+  # shadowing with a different message that names the tarball URL, so the
+  # pre-clear, not the retry, is the defence for the branch case.
+  local pin_err rc backup exact base_old old_url
   pin_err="$(mktemp)" || die "Failed to create a temporary file."
-  backup=""
-  exact="$(_registry_user_url "$NIXPM_NIXPKGS")"
+  if ! exact="$(_registry_user_url "$NIXPM_NIXPKGS")"; then
+    rm -f "$pin_err"
+    err "Could not read the flake registry ('nix registry list' failed); refusing to pin blind."
+    return 1
+  fi
   base_old=""
   if [[ "$NIXPM_NIXPKGS" != "nixpkgs" ]]; then
-    # A locked `flake:nixpkgs` entry also shadows `nixpkgs/<branch>`: nix
-    # resolves the branch through it and fails with the 2.31 marker.
-    base_old="$(_registry_user_url nixpkgs)"
+    # A locked `flake:nixpkgs` entry shadows `nixpkgs/<branch>` too: nix
+    # resolves the branch through it and refuses to re-point it.
+    if ! base_old="$(_registry_user_url nixpkgs)"; then
+      rm -f "$pin_err"
+      err "Could not read the flake registry ('nix registry list' failed); refusing to pin blind."
+      return 1
+    fi
   fi
-  if [[ -n "$exact" || -n "$base_old" ]]; then
+  # Back up whenever there is a file to save. nix may rewrite it at any
+  # point below, and "there was nothing worth saving" is how backups vanish.
+  backup=""
+  if [[ -f "$(_user_registry_file)" ]]; then
     backup="$(mktemp)" || die "Failed to create a temporary file."
     if ! cp "$(_user_registry_file)" "$backup" 2>/dev/null; then
       rm -f "$pin_err" "$backup"
       die "Could not back up $(_user_registry_file) before refreshing the pin."
     fi
-    if [[ -n "$exact" ]] && ! _nix_x registry remove "$NIXPM_NIXPKGS" >/dev/null 2>&1; then
-      rm -f "$pin_err" "$backup"
-      err "Could not clear the existing '${NIXPM_NIXPKGS}' pin — refusing to run a pin that would silently keep it."
-      return 1
-    fi
-    if [[ -n "$base_old" ]] && ! _nix_x registry remove nixpkgs >/dev/null 2>&1; then
-      rm -f "$pin_err" "$backup"
-      err "Could not clear the existing 'nixpkgs' pin — refusing to run a pin that would silently keep it."
-      return 1
-    fi
+  fi
+  old_url="${exact:-$base_old}"
+  if [[ -n "$old_url" && "$old_url" != https://releases.nixos.org/* && "$old_url" != https://channels.nixos.org/* ]]; then
+    warn "replacing the existing '${NIXPM_NIXPKGS}' pin (${old_url}) with the channel snapshot."
+  fi
+  if [[ -n "$exact" ]] && ! _nix_x registry remove "$NIXPM_NIXPKGS" >/dev/null 2>&1; then
+    err "Could not clear the existing '${NIXPM_NIXPKGS}' pin — refusing to run a pin that would silently keep it."
+    _restore_registry "$backup"
+    rm -f "$pin_err"
+    return 1
+  fi
+  if [[ -n "$base_old" ]] && ! _nix_x registry remove nixpkgs >/dev/null 2>&1; then
+    err "Could not clear the existing 'nixpkgs' pin — refusing to run a pin that would silently keep it."
+    _restore_registry "$backup"
+    rm -f "$pin_err"
+    return 1
   fi
   if _nix_x registry pin "$NIXPM_NIXPKGS" 2>"$pin_err"; then
     rm -f "$pin_err" "$backup"
@@ -742,32 +781,28 @@ _update_index_v2() {
     # `rc=$?` outside the if reads 0 (an if with no branch taken succeeds).
     rc=$?
   fi
-  # A locked *global* entry can still produce nix 2.31's marker; clear and
-  # retry the pin ONCE (kept from the 2.31 behaviour).
+  # A locked *global* entry can still produce the 2.31 marker; clear and
+  # retry the pin ONCE.
   if grep -qF "don't know how to set branch/tag name of input" "$pin_err"; then
     warn "pinning '${NIXPM_NIXPKGS}' hit a stale locked entry — removing '${NIXPM_NIXPKGS}' and retrying the pin once."
-    _nix_x registry remove "$NIXPM_NIXPKGS" 2>/dev/null || true
+    _nix_x registry remove nixpkgs 2>/dev/null || true
     if _nix_x registry pin "$NIXPM_NIXPKGS" 2>/dev/null; then
       rm -f "$pin_err" "$backup"
       _mark_channel_updated
       return 0
     fi
+    _restore_registry "$backup"
     rm -f "$pin_err"
-    if [[ -n "$backup" ]]; then
-      cp "$backup" "$(_user_registry_file)" 2>/dev/null && rm -f "$backup"
-    fi
     err "Could not pin '${NIXPM_NIXPKGS}' even after removing the stale entry. Check 'nix registry list' for leftovers, or set NIXPM_NIXPKGS to an unlocked ref, then re-run 'nixpm update'."
     return 1
   fi
-  # Any other pin failure (offline is the common one): restore the previous
-  # registry so cmd_upgrade's "continuing with the existing snapshot" keeps
-  # reading sensibly — the snapshot is a pin on v2.
+  # Any other pin failure (offline is the common one): restore so
+  # cmd_upgrade's "continuing with the existing snapshot" still reads a pin.
   if [[ -n "$backup" ]]; then
-    if cp "$backup" "$(_user_registry_file)" 2>/dev/null; then
-      rm -f "$backup"
+    if _restore_registry "$backup"; then
       err "nix registry pin '${NIXPM_NIXPKGS}' failed; the previous pin was restored."
     else
-      err "nix registry pin '${NIXPM_NIXPKGS}' failed, and the previous pin could not be restored — re-run 'nixpm update' when the network is back."
+      err "nix registry pin '${NIXPM_NIXPKGS}' failed; the registry could not be restored (the backup is named above)."
     fi
   else
     err "nix registry pin '${NIXPM_NIXPKGS}' failed; no pin was written."

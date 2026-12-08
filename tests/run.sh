@@ -51,8 +51,18 @@ fi
 if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
 if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
 if [[ -n "\${NIXPM_TEST_REGISTRY:-}" && "\$*" == *"registry list"* ]]; then cat "\$NIXPM_TEST_REGISTRY"; exit 0; fi
+if [[ -n "\${NIXPM_TEST_REGISTRY_LIST_FAIL:-}" && "\$*" == *"registry list"* ]]; then
+  echo "error: simulated registry read failure" >&2
+  exit 1
+fi
 if [[ -n "\${NIXPM_TEST_PIN_HARD_FAIL:-}" && "\$*" == *"registry pin"* ]]; then
+  [[ -n "\${NIXPM_TEST_PIN_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
   echo "error: simulated network failure" >&2
+  exit 1
+fi
+if [[ -n "\${NIXPM_TEST_PIN_FAIL_ALWAYS:-}" && "\$*" == *"registry pin"* ]]; then
+  [[ -n "\${NIXPM_TEST_PIN_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
+  echo "error: don't know how to set branch/tag name of input 'nixpkgs' in mode 'tarball'" >&2
   exit 1
 fi
 if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM_TEST_PIN_FAIL" ]]; then
@@ -60,6 +70,13 @@ if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM
   exit 1
 fi
 if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm -f "\$NIXPM_TEST_PIN_FAIL"; fi
+if [[ "\$*" == *"registry remove"* ]]; then
+  [[ -n "\${NIXPM_TEST_REMOVE_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
+  if [[ -n "\${NIXPM_TEST_REMOVE_FAIL_BASE:-}" && "\${*: -2}" == "remove nixpkgs" ]]; then
+    echo "error: simulated remove failure" >&2
+    exit 1
+  fi
+fi
 if [[ "\$*" == *"profile upgrade"* ]]; then
   if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL:-}" ]]; then
     if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_FAIL_OUT" >&2; else echo "error: upgrade dry run exploded" >&2; fi
@@ -79,6 +96,7 @@ EOF
 cat > "$TMP/shim/nix-channel" <<EOF
 #!/bin/bash
 echo "nix-channel \$*" >> "$TMP/log"
+if [[ -n "\${NIXPM_TEST_CHANNEL_FAIL:-}" ]]; then echo "error: simulated channel failure" >&2; exit 1; fi
 exit 0
 EOF
 chmod +x "$TMP/shim"/*
@@ -639,10 +657,36 @@ awk '/registry remove nixpkgs$/{rm=NR} /registry pin nixpkgs\/nixos-24\.05/{p=NR
 
 mkdir -p "$H/.config/nix"; printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg" NIXPM_TEST_PIN_HARD_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
 ck "$rc" 1 "failed refresh (offline) rc=1"
 printf '%s' "$r" | grep -q 'the previous pin was restored' && ck ok ok "failure says the previous pin was restored" || ck "$r" "restored" "restore message"
-ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "registry file restored byte-for-byte on pin failure"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "registry file restored after nix clobbered it (the assertion now bites)"
+
+# Both entries present, exact clear succeeds, base clear fails: the registry
+# must come back with BOTH entries, not with the first one already gone.
+printf '{"flakes":[{"from":{"id":"nixpkgs","type":"indirect"},"to":{"rev":"old"}},{"from":{"id":"nixpkgs/nixos-24.05","type":"indirect"},"to":{"rev":"oldb"}}],"version":2}\n' > "$H/.config/nix/registry.json"
+cp "$H/.config/nix/registry.json" "$TMP/reg-before"
+printf 'user   flake:nixpkgs https://releases.nixos.org/base.tar.zst\nuser   flake:nixpkgs/nixos-24.05 https://releases.nixos.org/branch.tar.zst\n' > "$TMP/reg2"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg2" NIXPM_TEST_REMOVE_CLOBBER=1 NIXPM_TEST_REMOVE_FAIL_BASE=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "failed base clear rc=1"
+printf '%s' "$r" | grep -q "Could not clear the existing 'nixpkgs' pin" && ck ok ok "failed base clear names the entry" || ck "$r" "msg" "base clear message"
+ck "$(cat "$H/.config/nix/registry.json")" "$(cat "$TMP/reg-before")" "partial clear restored the whole file (both entries back)"
+
+# An unreadable registry must be an error, not "nothing pinned here".
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY_LIST_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "unreadable registry rc=1 (no blind pin)"
+printf '%s' "$r" | grep -q 'refusing to pin blind' && ck ok ok "unreadable registry message names the refusal" || ck "$r" "blind" "blind-pin message"
+grep -q 'registry pin' "$TMP/log" && ck "$(cat "$TMP/log")" "no-pin" "no pin after a failed registry read" || ck ok ok "no pin call after a failed registry read"
+
+# The 2.31 retry path also has to restore when its second pin fails.
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg" NIXPM_TEST_PIN_FAIL_ALWAYS=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "retry-path failure rc=1"
+printf '%s' "$r" | grep -q 'even after removing the stale entry' && ck ok ok "retry-path failure reports the dead end" || ck "$r" "msg" "retry failure message"
+ck "$(cat "$H/.config/nix/registry.json")" "$(cat "$TMP/reg-before")" "retry-path failure restores the registry"
+rm -f "$H/.config/nix/registry.json"
 
 ln -sf "$TMP/v2store/xyz-profile" "$VP/channels-1-link"
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" generations 2>&1)"; rc=$?
@@ -1103,6 +1147,11 @@ ck "$r" "$(printf '%s\n' '==> Installed Nix packages:' 'hello-2.12.1' 'neovim-0.
 r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" apps 2>&1)"; rc=$?
 ck "$rc" 0 "v1 apps golden rc=0"
 ck "$r" "$(printf '%s\n' '==> Installed packages with .desktop files:' 'v1pkg-1.0' '  geany.desktop')" "v1 apps output is byte-identical"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP1" NIXPM_TEST_CHANNEL_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "v1 update exits nonzero when the channel refresh fails (no silent 0)"
+printf '%s' "$r" | grep -q 'nix-channel --update failed' && ck ok ok "v1 update names the failed channel refresh" || ck "$r" "msg" "v1 update failure message"
 
 cat > "$TMP/shim/nix-env" <<EOF
 #!/bin/bash
