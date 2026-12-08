@@ -28,7 +28,7 @@ A tiny, friendly package-manager wrapper around [Nix](https://nixos.org/). Inspi
 curl -fsSL https://raw.githubusercontent.com/strtPath/nixpm/main/scripts/install.sh | bash
 ```
 
-`main` is the release line — that URL always serves the latest tagged nixpm.
+`main` carries the current installer; the script resolves the newest published release and checksum-verifies the nixpm it installs.
 
 ### First time on plain Linux (not NixOS)
 
@@ -184,6 +184,12 @@ NIXPM_NIXPKGS="nixpkgs"
 #   auto  = only if a supported DE/WM is detected (default)
 #   false = never try
 NIXPM_RESTART_MENU="auto"
+
+# Allow unfree packages for install/upgrade on the v2 backend
+#   true|1|yes      = run those nix calls with NIXPKGS_ALLOW_UNFREE=1 --impure
+#   false|no|0|off  = leave nix's licence policy alone (default)
+# --impure also makes those four calls read ~/.config/nixpkgs/config.nix again.
+NIXPM_ALLOW_UNFREE="false"
 
 # --- Search speed (optional) ---
 # nixpm speeds up `search` by grepping a local index instead of asking nix to

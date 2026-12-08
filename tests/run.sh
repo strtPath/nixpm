@@ -20,6 +20,9 @@ H="$TMP/home"; mkdir -p "$H"
 export XDG_CONFIG_HOME="$H/.config" XDG_CACHE_HOME="$H/.cache"
 export XDG_STATE_HOME="$H/.local/state" XDG_DATA_HOME="$H/.local/share"
 export NIXPM_SEARCH_CACHE_DIR="$H/.cache/nixpm"
+# The unfree knob must start from a known state no matter what the host
+# shell exports; each fixture below opts in explicitly.
+unset NIXPM_ALLOW_UNFREE NIXPKGS_ALLOW_UNFREE
 export NIXPM_MEMINFO_FILE="$TMP/mi" NIXPM_CGROUP_FILE="$TMP/none"
 printf 'MemTotal:        8000000 kB\n' > "$TMP/mi"
 printf 'MemTotal:        3000000 kB\n' > "$TMP/mi_small"
@@ -28,16 +31,38 @@ printf 'MemTotal:        8000000 kB\nMemAvailable:    3000000 kB\n' > "$TMP/mi_a
 # no-nix PATH: symlink farm of the externals nixpm shells out to, minus nix.
 mkdir -p "$TMP/corebin"
 for t in cat date stat mktemp awk sed grep sort tr head tail sleep find \
-         basename cut wc rm mv mkdir touch ln cp tee; do
+         basename cut wc rm mv mkdir touch ln cp tee chmod sha256sum jq readlink; do
   ln -s "$(command -v "$t")" "$TMP/corebin/$t"
 done
 NONIXPATH="$TMP/corebin"
+# same farm minus jq: v2 must die with the spec message, not raw jq noise.
+NOJQPATH="$TMP/nojq"; mkdir -p "$NOJQPATH"
+for f in "$TMP/corebin"/*; do [[ "${f##*/}" == jq ]] || ln -s "$f" "$NOJQPATH/${f##*/}"; done
 
 # shims that log their invocations
 mkdir -p "$TMP/shim"; : > "$TMP/log"
 cat > "$TMP/shim/nix" <<EOF
 #!/bin/bash
 echo "nix \$*" >> "$TMP/log"
+echo "env NIXPKGS_ALLOW_UNFREE=\${NIXPKGS_ALLOW_UNFREE-<unset>}" >> "$TMP/log"
+if [[ -n "\${NIXPM_TEST_PLIST_FAIL:-}" && "\$*" == *"profile list --json"* ]]; then
+  echo "error: simulated profile list failure" >&2; exit 1
+fi
+if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
+if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
+if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM_TEST_PIN_FAIL" ]]; then
+  echo "error: don't know how to set branch/tag name of input 'nixpkgs' in mode 'tarball'" >&2
+  exit 1
+fi
+if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm -f "\$NIXPM_TEST_PIN_FAIL"; fi
+if [[ "\$*" == *"profile upgrade"* ]]; then
+  if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL:-}" ]]; then
+    if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_FAIL_OUT" >&2; else echo "error: upgrade dry run exploded" >&2; fi
+    exit "\$NIXPM_TEST_UPGRADE_FAIL"
+  fi
+  if [[ -n "\${NIXPM_TEST_UPGRADE_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_OUT" >&2; fi
+  exit 0
+fi
 for a in "\$@"; do [[ "\$a" == "search" ]] && { printf '* libc\n  The aXb C library\n'; exit 0; }; done
 exit 0
 EOF
@@ -52,6 +77,13 @@ echo "nix-channel \$*" >> "$TMP/log"
 exit 0
 EOF
 chmod +x "$TMP/shim"/*
+
+# issue #13 default fixture: a real v1-shaped profile link (store basename
+# ending -user-environment, the shape verified live) so backend detection
+# answers v1 with ZERO nix calls — every zero-nix-call assertion below
+# stays meaningful instead of accidentally passing on a probe.
+mkdir -p "$TMP/store/pkgs-user-environment" "$XDG_STATE_HOME/nix/profiles"
+ln -s "$TMP/store/pkgs-user-environment" "$XDG_STATE_HOME/nix/profiles/profile"
 
 # ---------- sourced-helper units ----------
 sed '$d' "$NIXPM" > "$TMP/helpers"
@@ -84,7 +116,7 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
 
   step "R3 _effective_mem_mb detection"
   m="$(NIXPM_MEMINFO_FILE=$TMP/mi _effective_mem_mb)"
-  ck "$m" 7812 "MemTotal kB -> MB (no MemAvailable present)"
+  ck "$m" 7812 "MemTotal kB -> MiB (no MemAvailable present)"
   m="$(NIXPM_MEMINFO_FILE=$TMP/mi_avail _effective_mem_mb)"
   ck "$m" 2929 "MemAvailable wins over MemTotal"
   printf '3221225472\n' > "$TMP/cg"
@@ -103,21 +135,325 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   ( NIXPM_MIN_INDEX_MEM_MB=6144 _full_eval_gate 'x' ) 2>/dev/null; ck "$?" 0 "big-enough passes"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' ) > "$TMP/g.out" 2>&1; ck "$?" 1 "below-threshold refuses"
   grep -q 'NIXPM_MIN_INDEX_MEM_MB=0' "$TMP/g.out" && ck ok ok "refusal names the override" || ck miss ok "override hint"
+  grep -qE 'found [0-9]+MiB' "$TMP/g.out" && ck ok ok "refusal reports MiB, not MB" || ck "$(cat "$TMP/g.out")" mib "MiB wording"
+  grep -qE 'needs ~[0-9]+GiB' "$TMP/g.out" && ck ok ok "requirement is labelled GiB, not GB" || ck "$(cat "$TMP/g.out")" gib "GiB wording"
+  # need=7000 is not a multiple of 1024: ceil is 7, floor is 6, a 2048 divisor
+  # is 3 and a hardcoded number is 99. Pin the value, not just the label.
+  printf 'MemTotal: 6000000 kB\n' > "$TMP/mi_odd"   # 5859 MiB
+  ( NIXPM_MIN_INDEX_MEM_MB=7000 NIXPM_MEMINFO_FILE="$TMP/mi_odd" _full_eval_gate 'x' ) > "$TMP/g3.out" 2>&1
+  grep -qxF '==> Low-RAM mode: x needs ~7GiB of memory (found 5859MiB) and can freeze this machine.' "$TMP/g3.out" \
+    && ck ok ok "requirement is ceil(need/1024), not floor, a divisor slip or a constant" \
+    || ck "$(cat "$TMP/g3.out")" ceil "requirement value"
+  ( NIXPM_MIN_INDEX_MEM_MB=6144 NIXPM_MEMINFO_FILE="$TMP/mi_odd" _full_eval_gate 'x' ) > "$TMP/g4.out" 2>&1
+  grep -qF 'needs ~6GiB of memory (found 5859MiB)' "$TMP/g4.out" \
+    && ck ok ok "6144 MiB is ~6GiB (kills +1024, /1024+1 and decimal-divisor spellings)" \
+    || ck "$(cat "$TMP/g4.out")" ceil-boundary "ceil boundary"
+  # A single sample cannot separate ceil(need/1024) from (need+b)/1024 for
+  # an arbitrary b. r=0 and r=1 already pin it: r=0 (need=6144) passes only
+  # b in [0,1023], r=1 (need=6145) only b in [1023,2046], so the two meet at
+  # b=1023 alone. r=0 is the only row that kills b=1024 (the +1024 nudge);
+  # r=1 the only one that kills b in [512,1022]. r=512/r=1023 are cheap
+  # extra samples; the discrimination rests on r=0 and r=1.
+  # Oracle: smallest k with k*1024 >= need, by a loop, not the +1023 trick.
+  printf 'MemTotal: 1024000 kB\n' > "$TMP/mi_low"
+  bad=""
+  for r in 0 1 512 1023; do
+    need=$((6144 + r)); k=0
+    while (( k * 1024 < need )); do k=$((k + 1)); done
+    out="$(NIXPM_MIN_INDEX_MEM_MB="$need" NIXPM_MEMINFO_FILE="$TMP/mi_low" _full_eval_gate 'x' 2>&1)"
+    printf '%s\n' "$out" | grep -q "needs ~${k}GiB of memory" || bad="${bad:+$bad }r=${r}(want ${k})"
+  done
+  ck "$bad" "" "ceil pinned at residues 0/1/512/1023 (independent oracle)"
   grep -q 'install <name>' "$TMP/g.out" && ck ok ok "search hint owned by gate" || ck miss ok "gate hint"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' upgrade ) > "$TMP/g2.out" 2>&1
   grep -q 'upgrade <name>' "$TMP/g2.out" && ck ok ok "upgrade hint for upgrade op" || ck miss ok "upgrade hint"
+  ( NIXPM_MIN_INDEX_MEM_MB=8192 NIXPM_MEMINFO_FILE="$TMP/mi" _full_eval_gate 'x' ) > "$TMP/g5.out" 2> "$TMP/g5.err"
+  ck "$(wc -c < "$TMP/g5.out" | tr -d ' ')" 0 "gate refusal writes nothing to stdout (never lands in a redirected result)"
+  grep -q 'Low-RAM mode' "$TMP/g5.err" && ck ok ok "gate refusal lands on stderr" || ck "$(cat "$TMP/g5.err")" gate-stderr "gate stderr"
   ( NIXPM_MEMINFO_FILE=$TMP/missing NIXPM_MIN_INDEX_MEM_MB=999999 _full_eval_gate 'x' ) 2>/dev/null
   ck "$?" 0 "unknown size never refuses"
+
+  step "issue #13: _detect_backend link shapes"
+  mkdir -p "$TMP/be/store" "$TMP/be/v1d" "$TMP/be/v2d" "$TMP/be/none" "$TMP/be/nest"
+  mkdir -p "$TMP/be/store/pkgs-user-environment" "$TMP/be/store/hm-profile"
+  ln -s "$TMP/be/store/pkgs-user-environment" "$TMP/be/v1d/profile"
+  ln -s "$TMP/be/store/hm-profile" "$TMP/be/v2d/profile"
+  ln -s profile-2-link "$TMP/be/nest/profile"
+  ln -s "$TMP/be/store/hm-profile" "$TMP/be/nest/profile-2-link"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/v1d _detect_backend)" v1 "nix-env link -> v1"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/v2d _detect_backend)" v2 "nix profile link -> v2 (live shape)"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/nest _detect_backend)" v2 "nested relative chain resolved fully"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH _detect_backend)" v1 "no link + silent nix -> v1, never guesses v2"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH NIXPM_TEST_NIX_VERSION=2.31.0 _detect_backend)" v2 "no link + nix 2.31 -> v2 (fresh box not stranded)"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH NIXPM_TEST_NIX_VERSION=2.14.1 _detect_backend)" v1 "no link + nix 2.14 -> v1"
+  ck "$(NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH NIXPM_TEST_NIX_VERSION=2.15.0 _detect_backend)" v2 "threshold edge: 2.15 -> v2"
+  : > "$TMP/log"
+  NIXPM_PROFILE_DIR=$TMP/be/none PATH=$TMP/shim:$PATH _detect_backend >/dev/null
+  grep -qx 'nix --version' "$TMP/log" && ck ok ok "unknown shape probes plain nix --version (non-vacuous, no _nix_x flags)" || ck "$(cat "$TMP/log")" "nix --version" "probe line exact"
+
+  step "R4 _preview_updates_v2: dry-run, renderer, failure, path block"
+  mkdir -p "$TMP/upv2" "$TMP/upv2/xyz-profile"
+  ln -s "$TMP/upv2/xyz-profile" "$TMP/upv2/profile"
+  printf '%s\n' '{"version":1,"elements":{"3221225472":{"active":true,"name":null,"attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}' > "$TMP/up.clean"
+  printf '%s\n' '{"version":1,"elements":{"1":{"active":true,"name":"p","attrPath":"p","storePaths":["/nix/store/xxxxpathstorehash00000-p-1.0"],"originalUrl":null,"inactive":false}}}' > "$TMP/up.path"
+  # Captured real shape: nix 2.36 prints `from flake 'A' to 'B'` (the format
+  # string in the binary is "upgrading '%s' from flake '%s' to '%s'"). The
+  # tarball line keeps the pre-basename-rev shape for _v2_rev.
+  printf "%s\n" \
+    "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'github:NixOS/nixpkgs/b134951a7bd11ba7e1c34e30f3c4b295c3a2e2b0?narHash=sha256-aaa%3D' to 'github:NixOS/nixpkgs/c5553051abcd4e5f60718293a4b5c6d7e8f90123?narHash=sha256-bbb%3D'" \
+    "upgrading 'legacyPackages.x86_64-linux.ghi' from flake 'https://example.org/nixpkgs-25.11pre.9f3c995fd7be05/nixexprs.tar.zst?narHash=sha256-ccc%3D' to 'https://example.org/nixpkgs-25.11pre.ab12cd34ef5600/nixexprs.tar.zst?narHash=sha256-ddd%3D'" \
+    > "$TMP/up.out"
+  pv(){ NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$1" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _preview_updates_v2 2>&1; }
+  : > "$TMP/log"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.out" pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 0 "preview rc=0"
+  grep -q 'profile upgrade --all --dry-run' "$TMP/log" && ck ok ok "preview passes --all --dry-run (B1: profile not mutated)" || ck "$(cat "$TMP/log")" "dry-run" "dry-run flag"
+  printf '%s' "$out" | grep -q 'hello: b134951a7bd1 -> c5553051abcd' && ck ok ok "summary renders from flake 'A' to 'B' (N1: the real nix format)" || ck "$out" "rendered-summary" "summary renderer"
+  printf '%s' "$out" | grep -q 'ghi: 9f3c995fd7be -> ab12cd34ef56' && ck ok ok "tarball refs render the pre-basename rev" || ck "$out" "tarball-rev" "tarball rev render"
+  printf '%s' "$out" | grep -q 'nixexprs.tar.zst' && ck "$out" "no-urls" "no raw URLs in summary" || ck ok ok "no raw URLs in summary"
+  printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "no-blanket" "no blanket up-to-date line on v2" || ck ok ok "no blanket up-to-date line on v2"
+  : > "$TMP/log"
+  out="$(NIXPM_TEST_UPGRADE_FAIL=7 pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 7 "failed dry run returns nix's rc unchanged (H2: no silent set -e abort)"
+  printf '%s' "$out" | grep -q 'dry run failed (exit 7)' && ck ok ok "dry-run failure warning carries nix's rc" || ck "$out" "warn" "dry-run failure warning"
+  printf '%s' "$out" | grep -q 'no flake source' && ck "$out" "no-path-note" "flake-only failure must not print a 0-package path note (fails if the preview guard is dropped)" || ck ok ok "flake-only preview failure prints no path note"
+  out="$(pv "$TMP/up.path")"
+  printf '%s' "$out" | grep -q 'no flake source' && ck ok ok "path-element block fires (B3-i, both surfaces)" || ck "$out" "path-note" "path-element block"
+  # issue #16: an empty summary file must never abort the renderer, and the
+  # up-to-date line must be honest: emitted only when the dry run covered
+  # every element (up.clean has none without originalUrl; up.path has one).
+  : > "$TMP/up.empty"
+  ( set -o pipefail; _v2_upgrade_summary "$TMP/up.empty" > "$TMP/rend.out" ); rc=$?
+  ck "$rc" 0 "empty summary: renderer returns 0 under pipefail (returns 1 if the guard is removed)"
+  [[ ! -s "$TMP/rend.out" ]] && ck ok ok "empty summary renders nothing" || ck "$(cat "$TMP/rend.out")" "quiet" "empty summary quiet"
+  out="$( ( set -e; set -o pipefail; pv "$TMP/up.clean" ) 2>&1 )"; rc=$?
+  ck "$rc" 0 "preview empty-success rc=0 under set -e + pipefail (base aborts at this assignment)"
+  printf '%s' "$out" | grep -qi 'up to date' && ck ok ok "flake-only profile + no upgrades: up-to-date line" || ck "$out" "up-to-date" "empty preview message"
+  out="$(pv "$TMP/up.path")"; rc=$?
+  ck "$rc" 0 "preview empty-success rc=0 with path element"
+  printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "no-blanket" "no blanket line when elements went unchecked (fails if the npath gate is dropped)" || ck ok ok "no blanket line when elements went unchecked"
+  printf '%s' "$out" | grep -q 'no flake source' && ck ok ok "path block stays the signal on an empty preview" || ck "$out" "path-note" "path note on empty preview"
+  # two non-flake elements vs one flake element: the count must be 2, so the
+  # assertion fails if the predicate is ever inverted (N7).
+  printf '%s\n' '{"version":3,"elements":{"a":{"active":true,"priority":5,"storePaths":["/nix/store/xxxastorehash000000000-a-1.0"]},"c":{"active":true,"priority":5,"storePaths":["/nix/store/zzzcstorehash000000000-c-1.1"]},"b":{"active":true,"attrPath":"legacyPackages.x86_64-linux.b","originalUrl":"flake:nixpkgs","outputs":null,"priority":5,"storePaths":["/nix/store/yyybstorehash000000000-b-2.0"],"url":"https://example/nixexprs.tar.zst"}}}' > "$TMP/up.v3mix"
+  out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.v3mix" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _v2_path_element_count)"
+  ck "$out" 2 "schema v3: the two elements without originalUrl count as non-flake (fails if the predicate is inverted)"
+
+  step "issue #17: preview honours NIXPM_ALLOW_UNFREE (sourced helper)"
+  NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
+  : > "$TMP/log"
+  pv "$TMP/up.clean" >/dev/null
+  grep -qx "$NIXPREFIX profile upgrade --all --dry-run" "$TMP/log" \
+    && ck ok ok "preview knob off: exact full argv, no --impure" || ck "$(cat "$TMP/log")" off-line "preview knob-off argv"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+    "preview knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+  : > "$TMP/log"
+  NIXPM_ALLOW_UNFREE=true pv "$TMP/up.clean" >/dev/null
+  grep -qx "$NIXPREFIX profile upgrade --all --dry-run --impure" "$TMP/log" \
+    && ck ok ok "preview knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "preview knob-on argv"
+  grep -A1 -xF "$NIXPREFIX profile upgrade --all --dry-run --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+    && ck ok ok "preview knob on: the dry run's own call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "preview knob-on env"
+
+  # N1 (PR #23 round 1): the check must run before the capture, so a bad value
+  # is visible from the preview path and not eaten by _upgrade_run_v2.
+  : > "$TMP/log"
+  out="$(NIXPM_ALLOW_UNFREE=tru pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 0 "preview bad value: rc=0"
+  ck "$(printf '%s\n' "$out" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+    "preview bad value: one visible warning through _preview_updates_v2 (red on the pre-hoist head)"
+
+  step "issue #17: NIXPM_ALLOW_UNFREE grammar"
+  ck "$NIXPM_ALLOW_UNFREE" false "materialised default is a recognised OFF value"
+  uf(){ local val="$1"; shift; NIXPM_ALLOW_UNFREE="$val" PATH="$TMP/shim:$NONIXPATH" _nix_x_unfree "$@" 2>&1; }
+  : > "$TMP/log"
+  out="$( { uf tru eval --json one; uf tru eval --json two; } )"
+  ck "$(printf '%s\n' "$out" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+    "tru: exactly one warning across two calls"
+  grep -qx "$NIXPREFIX eval --json one" "$TMP/log" \
+    && grep -qx "$NIXPREFIX eval --json two" "$TMP/log" \
+    && ck ok ok "tru: both calls stay off (exact full argv)" || ck "$(cat "$TMP/log")" off-lines "tru argv"
+  ck "$(grep -c -- '--impure' "$TMP/log")" 0 "tru: never appends --impure"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=1' "$TMP/log")" 0 "tru: never exports the allow var"
+  : > "$TMP/log"
+  out="$(uf YES eval --json yes-one)"
+  ck "$(printf '%s\n' "$out" | grep -c 'not recognised')" 0 "YES: no warning"
+  grep -qx "$NIXPREFIX eval --json yes-one --impure" "$TMP/log" \
+    && ck ok ok "YES: --impure appended after the subcommand" || ck "$(cat "$TMP/log")" on-line "YES argv"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=1' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+    "YES: every nix call saw NIXPKGS_ALLOW_UNFREE=1"
+  for v in '' false no 0 off; do
+    : > "$TMP/log"
+    out="$(uf "$v" eval --json "off-$v")"
+    ck "$(printf '%s\n' "$out" | grep -c 'not recognised')" 0 "value '${v:-<empty>}': recognised off, silent"
+    grep -qx "$NIXPREFIX eval --json off-$v" "$TMP/log" \
+      && ck ok ok "value '${v:-<empty>}': exact off argv" || ck "$(cat "$TMP/log")" off-line "off argv '${v:-<empty>}'"
+  done
+
+  step "issue #17: upgrade failure excerpt (R3) and unfree hint (R4)"
+  cat > "$TMP/err.long" <<'NIXERR'
+unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache...
+warning: 'upgrade' is a deprecated alias for 'profile upgrade'
+error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+bws note 01
+bws note 02
+bws note 03
+bws note 04
+bws note 05
+bws note 06
+bws note 07
+bws note 08
+bws note 09
+bws note 10
+bws note 11
+bws note 12
+bws note 13
+bws note 14
+bws note 15
+bws note 16
+bws note 17
+bws note 18
+bws note 19
+NIXERR
+  cat > "$TMP/err.short" <<'NIXERR'
+error: getting status of '/nix/store/missing-bws': No such file or directory
+short detail one
+short detail two
+NIXERR
+  cat > "$TMP/err.other" <<'NIXERR'
+warning: some chatter
+error: flake 'nixpkgs' does not provide attribute 'packages.x86_64-linux.not-found'
+other detail one
+NIXERR
+  r3(){ local td="$1" f="$2"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+        TMPDIR="$td" NIXPM_TEST_UPGRADE_FAIL=1 NIXPM_TEST_UPGRADE_FAIL_OUT="$f" \
+          PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+          >"$TMP/r3.out" 2>"$TMP/r3.err"
+        echo "$?" > "$TMP/r3.rc"; }
+  r3 "$TMP/td.long" "$TMP/err.long"
+  ck "$(cat "$TMP/r3.rc")" 1 "long block: nix's rc still returned"
+  grep -qxF "  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')" "$TMP/r3.err" \
+    && ck ok ok "long block: reason line appears verbatim, two-space indented" || ck "$(cat "$TMP/r3.err")" reason "reason excerpt"
+  grep -qxF '  bws note 11' "$TMP/r3.err" \
+    && ck ok ok "long block: 12th non-blank line included (cap slices from the head)" || ck "$(cat "$TMP/r3.err")" cap "twelfth line"
+  ck "$(grep -cF 'bws note 12' "$TMP/r3.err")" 0 "long block: 13th line omitted"
+  grep -qxF '  ... 8 later lines omitted ...' "$TMP/r3.err" \
+    && ck ok ok "long block: marker counts the 8 omitted lines" || ck "$(cat "$TMP/r3.err")" marker "omission marker"
+  awk '/has an unfree license/{r=NR} /later lines omitted/{m=NR} END{exit !(r && m && r<m)}' "$TMP/r3.err" \
+    && ck ok ok "long block: marker sits below the reason" || ck "$(cat "$TMP/r3.err")" order "marker order"
+  grep -qxF 'To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.' "$TMP/r3.err" \
+    && ck ok ok "unfree marker: hint names the knob and the config path" || ck "$(cat "$TMP/r3.err")" hint "unfree hint"
+  ck "$(find "$TMP/td.long" -mindepth 1 | wc -l | tr -d ' ')" 0 "long block: temp file removed after the excerpt"
+  r3 "$TMP/td.short" "$TMP/err.short"
+  ck "$(cat "$TMP/r3.rc")" 1 "short block: nix's rc still returned"
+  grep -qxF "  error: getting status of '/nix/store/missing-bws': No such file or directory" "$TMP/r3.err" \
+    && ck ok ok "short block: excerpt printed" || ck "$(cat "$TMP/r3.err")" excerpt "short excerpt"
+  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "short block: no omission marker under the cap"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3.err")" 0 "short block: no unfree hint for a different failure"
+  ck "$(find "$TMP/td.short" -mindepth 1 | wc -l | tr -d ' ')" 0 "short block: temp file removed"
+  r3 "$TMP/td.other" "$TMP/err.other"
+  ck "$(cat "$TMP/r3.rc")" 1 "other failure: nix's rc still returned"
+  grep -qxF "  error: flake 'nixpkgs' does not provide attribute 'packages.x86_64-linux.not-found'" "$TMP/r3.err" \
+    && ck ok ok "other failure: excerpt printed" || ck "$(cat "$TMP/r3.err")" excerpt "other excerpt"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3.err")" 0 "other failure: no unfree hint"
+  ck "$(find "$TMP/td.other" -mindepth 1 | wc -l | tr -d ' ')" 0 "other failure: temp file removed"
+
+  cat > "$TMP/err.twoblock" <<'NIXERR'
+error: transient early failure that must not be shown
+retrying once
+error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+final detail one
+NIXERR
+  r3 "$TMP/td.twoblock" "$TMP/err.twoblock"
+  ck "$(cat "$TMP/r3.rc")" 1 "two error blocks: nix's rc still returned"
+  grep -qxF "  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')" "$TMP/r3.err" \
+    && ck ok ok "final reason printed verbatim (the anchor row below is the killer)" || ck "$(cat "$TMP/r3.err")" last-anchor "last-block reason"
+  ck "$(grep -c 'transient early failure' "$TMP/r3.err")" 0 "an earlier error: block is never shown (red on a first-anchor mutant)"
+
+  cat > "$TMP/err.twelve" <<'NIXERR'
+error: boundary reason
+b 02
+b 03
+b 04
+b 05
+b 06
+b 07
+b 08
+b 09
+b 10
+b 11
+b 12
+NIXERR
+  r3 "$TMP/td.twelve" "$TMP/err.twelve"
+  ck "$(grep -c 'later lines omitted' "$TMP/r3.err")" 0 "exactly 12 non-blank lines: no omission marker"
+  grep -qxF '  b 12' "$TMP/r3.err" \
+    && ck ok ok "exactly 12: the last line is shown" || ck "$(cat "$TMP/r3.err")" twelve "twelfth line shown"
+
+  cat > "$TMP/err.blank" <<'NIXERR'
+error: blank line in the block
+b 02
+b 03
+
+b 05
+b 06
+b 07
+b 08
+b 09
+b 10
+b 11
+b 12
+b 13
+b 14
+NIXERR
+  r3 "$TMP/td.blank" "$TMP/err.blank"
+  ck "$(grep -Ec '^  (error: blank line in the block|b [0-9]+)$' "$TMP/r3.err")" 12 "blank line inside the block is skipped, not printed"
+  grep -qxF '  ... 1 later lines omitted ...' "$TMP/r3.err" \
+    && ck ok ok "blank line does not count toward the cap (13 non-blank -> one omitted)" || ck "$(cat "$TMP/r3.err")" blank-cap "blank cap"
+
+  cat > "$TMP/err.noanchor" <<'NIXERR'
+warning: only chatter here
+fatal: a failure with no error: line
+NIXERR
+  r3 "$TMP/td.noanchor" "$TMP/err.noanchor"
+  ck "$(cat "$TMP/r3.rc")" 1 "no anchor: nix's rc still returned"
+  ck "$(wc -c < "$TMP/r3.err" | tr -d ' ')" 0 "no anchor: nothing is dumped (red if the anchor guard is dropped)"
+
+  r3on(){ local td="$1" f="$2"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+        NIXPM_ALLOW_UNFREE=true TMPDIR="$td" NIXPM_TEST_UPGRADE_FAIL=1 NIXPM_TEST_UPGRADE_FAIL_OUT="$f" \
+          PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+          >"$TMP/r3o.out" 2>"$TMP/r3o.err"
+        echo "$?" > "$TMP/r3.rc"; }
+  r3on "$TMP/td.on" "$TMP/err.long"
+  grep -qF 'has an unfree license' "$TMP/r3o.err" \
+    && ck ok ok "knob on + unfree failure: the reason is still shown" || ck "$(cat "$TMP/r3o.err")" on-reason "knob-on reason"
+  ck "$(grep -c 'NIXPM_ALLOW_UNFREE=true' "$TMP/r3o.err")" 0 "knob already on: the hint is suppressed (it would name a set knob)"
+  r3ok(){ local td="$1"; rm -rf "$td"; mkdir -p "$td"; : > "$TMP/r3.sum"
+          TMPDIR="$td" NIXPM_TEST_UPGRADE_OUT="$TMP/up.out" \
+            PATH="$TMP/shim:$NONIXPATH" _upgrade_run_v2 "$TMP/r3.sum" _nix_x profile upgrade --all \
+            >"$TMP/r3s.out" 2>"$TMP/r3s.err"
+          echo "$?" > "$TMP/r3.rc"; }
+  r3ok "$TMP/td.ok"
+  ck "$(cat "$TMP/r3.rc")" 0 "success: rc=0"
+  ck "$(wc -c < "$TMP/r3s.out" | tr -d ' ')" 0 "success: no stdout"
+  ck "$(wc -c < "$TMP/r3s.err" | tr -d ' ')" 0 "success: zero new stderr lines"
+  ck "$(grep -c 'upgrading' "$TMP/r3.sum")" 2 "success: summary capture unchanged"
+  ck "$(find "$TMP/td.ok" -mindepth 1 | wc -l | tr -d ' ')" 0 "success: temp file removed"
+
+
 ) 2>/dev/null
 
 # ---------- CLI units ----------
 run(){ PATH="$1" HOME="$H" "$BASH" "$NIXPM" "${@:2}" ; }
 
 step "CLI: R1/R2 no-nix preflight"
+srcver="$(sed -n 's/^readonly NIXPM_VERSION="\([^"]*\)"$/\1/p' "$NIXPM")"
+[[ -n "$srcver" ]] || { echo "  FAIL: cannot parse NIXPM_VERSION from bin/nixpm"; echo f >> "$TALLY"; }
 r="$(run "$NONIXPATH" --version 2>&1)"; rc=$?
-ck "$rc|$(printf '%s' "$r" | grep -c 'nixpm 0.3.1')" "0|1" "--version works with no nix (R1)"
+ck "$rc|$r" "0|nixpm $srcver" "--version works with no nix and prints the source version (R1)"
 r="$(run "$NONIXPATH" help 2>&1)"; rc=$?
 ck "$rc" 0 "help works with no nix (R1)"
+printf '%s\n' "$r" | grep -q 'much RAM, in MiB' \
+  && ck ok ok "help labels the gate in MiB" || ck "$r" help-mib "help MiB"
+printf '%s' "$r" | grep -q '"info" refuse' && ck ok ok "help low-RAM note names info (#12 review)" || ck miss ok "help names info"
 r="$(run "$NONIXPATH" install x 2>&1)"; rc=$?
 printf '%s' "$r" | grep -qF '\n' && haslit=yes || haslit=no
 ck "$rc/$haslit" "1/no" "install w/o nix: rc=1, no literal backslash-n (R2)"
@@ -139,6 +475,14 @@ grep -q 'nix-env' "$TMP/log" && ck "$(cat "$TMP/log")" "no-nix-env" "zero nix-en
 r="$(run "$TMP/shim:$NONIXPATH" upgrade hello 2>&1)"; rc=$?
 ck "$rc" 0 "targeted upgrade stays ungated (R11)"
 grep -q 'nix-env -u hello' "$TMP/log" && ck ok ok "targeted upgrade ran nix-env -u hello" || ck "$(cat "$TMP/log")" "nix-env -u hello" "targeted cmd"
+
+step "CLI: R3 gate on info (#7, shimmed nix, fake small mem)"
+: > "$TMP/log"
+r="$(run "$TMP/shim:$NONIXPATH" info hello 2>&1)"; rc=$?
+ck "$rc" 3 "info on small mem: rc=3 (#7)"
+grep -q 'nix' "$TMP/log" && ck "$(cat "$TMP/log")" "silent" "info refusal called nix anyway (#7)" || ck ok ok "info refusal ran ZERO nix calls (#7)"
+grep -q 'Low-RAM' <<<"$r" && ck ok ok "info shows low-RAM notice" || ck "$r" "notice" "info notice text"
+grep -q 'install <name>' <<<"$r" && ck ok ok "info refusal points at install-by-name" || ck "$r" "install-hint" "info hint points at install"
 
 step "stale index served on low-RAM box (no rebuild, no eval)"
 # Same small-mem box, but an index exists on disk (seeded on a bigger box,
@@ -190,6 +534,13 @@ ck "$rc" 0 "--rebuild rc=0"
 grep -q 'nix .*search' "$TMP/log" && ck ok ok "--rebuild called nix search" || ck "$(cat "$TMP/log")" "search-call" "--rebuild forces eval"
 printf '%s' "$r" | grep -q 'libc' && ck ok ok "--rebuild result served from new index" || ck "$r" "libc" "--rebuild result"
 
+step "info runs ungated on a big machine (#7, positive control)"
+: > "$TMP/log"
+r="$(run "$TMP/shim:$NONIXPATH" info hello 2>&1)"; rc=$?
+ck "$rc" 1 "big-mem info reaches not-found (gate passed, shims return empty)"
+grep -q 'eval --json' "$TMP/log" && ck ok ok "big-mem info reached nix eval" || ck "$(cat "$TMP/log")" "nix-eval-call" "big-mem info reached nix"
+grep -qi 'Low-RAM' <<<"$r" && ck "$r" "no-notice" "big-mem info showed a low-RAM notice" || ck ok ok "big-mem info never sees the gate"
+
 step "R5 apps multi-output (shim)"
 mkdir -p "$TMP/fakebin/share/applications"; : > "$TMP/fakebin/share/applications/geany.desktop"
 cat > "$TMP/shim/nix-env" <<EOF
@@ -208,6 +559,523 @@ ck "$rc" 0 "apps rc=0 with 7 desktop files"
 n="$(printf '%s\n' "$r" | grep -c '^  .*\.desktop$')"
 ck "$n" 5 "apps caps listing at 5 without dying"
 
+step "issue #13: v2 backend CLI (real -profile link fixture)"
+VP="$TMP/v2prof"; mkdir -p "$VP" "$TMP/v2store/xyz-profile"
+ln -s "$TMP/v2store/xyz-profile" "$VP/profile"
+cat > "$TMP/plist" <<'EOF'
+{"version":1,"elements":{"9223372036854775807":{"active":true,"name":"hello","attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false},"3221225472":{"active":true,"name":null,"attrPath":"neovim","storePaths":["/nix/store/bbbaenevimstorehash0000-neovim-0.10.0-bin","/nix/store/ccccineovimstorehash000-neovim-0.10.0-man"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}
+EOF
+V2P="$TMP/shim:$NONIXPATH"
+# Card watch item: prove every v2 step is free of BOTH nix-env and
+# nix-channel calls, not only the one subcommand a specific assertion names.
+v1calls() { grep -qE 'nix-env|nix-channel' "$TMP/log"; }
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 0 "v2 list rc=0"
+printf '%s' "$r" | grep -q hello && printf '%s' "$r" | grep -q neovim && ck ok ok "v2 list shows both elements" || ck "$r" "hello+neovim" "v2 list content"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 list makes ZERO nix-env/nix-channel calls" || ck ok ok "v2 list never calls nix-env or nix-channel"
+grep -q 'profile list --json' "$TMP/log" && ck ok ok "v2 list reads nix profile list --json" || ck miss ok "profile list call logged"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "v2 install rc=0"
+grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "install -> nix profile install nixpkgs#hello" || ck "$(cat "$TMP/log")" "profile-install" "install call shape"
+grep -q 'nix-env -iA' "$TMP/log" && ck called ok "install makes NO nix-env -iA call" || ck ok ok "no nix-env -iA on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 install makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 install"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$TMP/shim:$NOJQPATH" list 2>&1)"; rc=$?
+ck "$rc" 1 "jq missing: v2 list exits 1 (M1: die not swallowed by the subshell)"
+printf '%s' "$r" | grep -q "nix profile install nixpkgs#jq" && ck ok ok "jq message names the fix verbatim" || ck "$r" "jq-msg" "jq message"
+printf '%s' "$r" | grep -q 'command not found' && ck "$r" "no-raw-jq-error" "no raw 'jq: command not found' leak" || ck ok ok "no raw jq error"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
+ck "$rc" 0 "v2 remove rc=0"
+grep -q 'profile remove 9223372036854775807' "$TMP/log" && ck ok ok "remove resolves name to element key" || ck "$(cat "$TMP/log")" "profile-remove-key" "remove by element key"
+grep -q 'nix-env -e' "$TMP/log" && ck called ok "remove makes NO nix-env -e call" || ck ok ok "no nix-env -e on v2"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 remove makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 remove"
+
+: > "$TMP/log"; touch "$H/.cache/nixpm" 2>/dev/null || mkdir -p "$H/.cache/nixpm"
+touch "$TMP/stamp"; sleep 1.1
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "v2 update rc=0"
+grep -q 'registry pin nixpkgs' "$TMP/log" && ck ok ok "update -> nix registry pin nixpkgs" || ck "$(cat "$TMP/log")" "pin" "update pin call"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 update makes ZERO nix-env/nix-channel calls" || ck ok ok "zero nix-env/nix-channel on v2 update"
+[[ "$H/.cache/nixpm/.last-update" -nt "$TMP/stamp" ]] && ck ok ok "marker mtime moved on v2 update" || ck missing ok "marker moved"
+
+printf 'locked\n' > "$TMP/pf"; : > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_PIN_FAIL="$TMP/pf" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "branch-pin retry recovers (rc=0)"
+[[ ! -f "$TMP/pf" ]] && ck ok ok "stale entry removed by retry" || ck present ok "pin-fail fixture consumed"
+awk '/registry remove nixpkgs/{r=NR} /registry pin nixpkgs\/nixos-24\.05/{p=NR} END{exit !(r && p && p>r)}' "$TMP/log" \
+  && ck ok ok "log: registry remove then SECOND pin of the branch ref" || ck "$(cat "$TMP/log")" "remove<pin" "retry ordering"
+printf '%s' "$r" | grep -q 'stale locked entry' && ck ok ok "warning names what happened" || ck "$r" "warn" "retry warning"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "channel name on v2 update rc=1"
+printf '%s' "$r" | grep -q 'indirect flake ref' && ck ok ok "die names the fix (indirect flake ref)" || ck "$r" "msg" "bad-ref message"
+[[ ! -s "$TMP/log" ]] && ck ok ok "died before ANY nix call (no probe: -profile link fixture)" || ck "$(cat "$TMP/log")" "empty" "bad-ref log stays empty"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 1 "channel name on v2 install rc=1"
+[[ ! -s "$TMP/log" ]] && ck ok ok "install also dies before any nix call" || ck "$(cat "$TMP/log")" "empty" "install bad-ref log empty"
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "v2 targeted upgrade rc=0"
+grep -q 'profile upgrade 9223372036854775807' "$TMP/log" && ck ok ok "upgrade by element key" || ck "$(cat "$TMP/log")" "profile-upgrade" "upgrade call shape"
+grep -q 'nix-env -u' "$TMP/log" && ck called ok "targeted upgrade makes NO nix-env -u call" || ck ok ok "no nix-env -u on v2"
+# T1 (review r2): a SUCCESSFUL targeted upgrade still prints the applied
+# block — only the path-element block and the blanket line are full-run
+# only. Pins the tail sentence in spec R4.
+: > "$TMP/log"
+printf '%s\n' "upgrading 'hello' from flake 'github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567' to 'github:NixOS/nixpkgs/fedcba9876543210fedcba9876543210fedcba98'" > "$TMP/up.targeted"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.targeted" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade with an upgrade rc=0"
+printf '%s' "$r" | grep -q 'Upgrades applied:' && ck ok ok "targeted success prints the applied block (fails if the tail is gated on arg count)" || ck "$r" "applied-header" "targeted applied block"
+printf '%s' "$r" | grep -q 'hello: 0123456789ab -> fedcba987654' && ck ok ok "targeted success renders its rev transition" || ck "$r" "rendered" "targeted rendered line"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 upgrade makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 upgrade"
+
+
+# issue #16: upgrade-all must stay visible when the dry run finds nothing
+# and when it fails. plist is flake-only (npath=0, blanket honest);
+# plist.mixed adds one path element (npath=1, blanket suppressed).
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all with nothing to do rc=0"
+grep -q 'profile upgrade --all' "$TMP/log" && ck ok ok "upgrade-all calls nix profile upgrade --all" || ck "$(cat "$TMP/log")" "upgrade --all" "upgrade-all call shape"
+printf '%s' "$r" | grep -qi 'up to date' && ck ok ok "upgrade-all says so when there is nothing to do (fails if the blanket elif is removed)" || ck "$r" "up-to-date" "upgrade-all empty message"
+printf '%s\n' '{"version":1,"elements":{"7":{"active":true,"name":"p","attrPath":"p","storePaths":["/nix/store/aaaapathstorehash000000-p-1.0"],"originalUrl":null,"inactive":false},"9":{"active":true,"name":"hello","attrPath":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}' > "$TMP/plist.mixed"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.mixed" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all empty on mixed profile rc=0"
+printf '%s' "$r" | grep -qi 'up to date' && ck "$r" "no-blanket" "mixed profile: no blanket line (nix skipped path elements)" || ck ok ok "mixed profile: no blanket line"
+printf '%s' "$r" | grep -q 'no flake source' && ck ok ok "mixed profile keeps the path block after an empty run" || ck "$r" "path-note" "mixed path block"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.mixed" NIXPM_TEST_UPGRADE_FAIL=7 NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 7 "upgrade-all failure rc=nix's rc (7), not a generic 1"
+printf '%s' "$r" | grep -q 'upgrade failed (exit 7)' && ck ok ok "upgrade-all failure is reported with nix's rc, never silent (issue #16)" || ck "$r" "warn" "upgrade-all failure warning"
+printf '%s' "$r" | grep -q 'no flake source' && ck ok ok "path note survives the failure path" || ck "$r" "path-note" "path note after failure"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 7 "flake-only upgrade-all failure rc=7"
+printf '%s' "$r" | grep -q 'no flake source' && ck "$r" "no-0-note" "flake-only upgrade-all failure must not print a 0-package path note (fails if the -gt 0 guard is dropped)" || ck ok ok "flake-only upgrade-all failure prints no path note"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade with nothing to do rc=0"
+printf '%s' "$r" | grep -qi 'up to date' && ck "$r" "no-targeted-blanket" "targeted empty upgrade prints no blanket line (rev 7: full-run only)" || ck ok ok "targeted empty upgrade prints no blanket line"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.mixed" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade on a mixed profile rc=0"
+printf '%s' "$r" | grep -q 'no flake source' && ck "$r" "no-targeted-path-note" "targeted upgrade never prints the path block (fails if the arg-count guard on the path tail is dropped)" || ck ok ok "targeted upgrade never prints the path block"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 7 "targeted upgrade failure rc=nix's rc (7)"
+printf '%s' "$r" | grep -q "upgrade failed (exit 7).*hello" && ck ok ok "targeted failure names the package and the rc" || ck "$r" "warn-pkg" "targeted failure warning"
+
+step "issue #17: NIXPM_ALLOW_UNFREE per call site (install, upgrade --all, targeted)"
+NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
+# The install default-off case is also the unset/default path: the suite
+# unsets NIXPM_ALLOW_UNFREE at the top and the script materialises false.
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "install default-off rc=0"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
+  && ck ok ok "install knob off: exact full argv (no --impure)" || ck "$(cat "$TMP/log")" off-line "install knob-off argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "install knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=true NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "install knob on rc=0"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" \
+  && ck ok ok "install knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "install knob-on argv"
+grep -A1 -xF "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "install knob on: the install call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "install knob-on env"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all default-off rc=0"
+grep -qx "$NIXPREFIX profile upgrade --all" "$TMP/log" \
+  && ck ok ok "upgrade-all knob off: exact full argv (no --impure)" || ck "$(cat "$TMP/log")" off-line "upgrade-all knob-off argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "upgrade-all knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=1 NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all knob on rc=0"
+grep -qx "$NIXPREFIX profile upgrade --all --impure" "$TMP/log" \
+  && ck ok ok "upgrade-all knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "upgrade-all knob-on argv"
+grep -A1 -xF "$NIXPREFIX profile upgrade --all --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "upgrade-all knob on: the upgrade call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "upgrade-all knob-on env"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted upgrade default-off rc=0"
+grep -qx "$NIXPREFIX profile upgrade 9223372036854775807" "$TMP/log" \
+  && ck ok ok "targeted knob off: exact full argv (no --impure)" || ck "$(cat "$TMP/log")" off-line "targeted knob-off argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "targeted knob off: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=yes NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" upgrade hello 2>&1)"; rc=$?
+ck "$rc" 0 "targeted knob on rc=0"
+grep -qx "$NIXPREFIX profile upgrade 9223372036854775807 --impure" "$TMP/log" \
+  && ck ok ok "targeted knob on: --impure is the last argv token" || ck "$(cat "$TMP/log")" on-line "targeted knob-on argv"
+grep -A1 -xF "$NIXPREFIX profile upgrade 9223372036854775807 --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "targeted knob on: the upgrade call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "targeted knob-on env"
+
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=tru NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "upgrade-all tru: rc=0"
+ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+  "upgrade-all tru: one visible warning (N1: was swallowed by the captured stderr)"
+ck "$(grep -c -- '--impure' "$TMP/log")" 0 "upgrade-all tru: no --impure in any nix call"
+r="$(run "$NONIXPATH" help 2>&1)"
+printf '%s\n' "$r" | grep -q 'NIXPM_ALLOW_UNFREE' \
+  && ck ok ok "help Configuration block lists the unfree knob" || ck miss ok "help unfree knob"
+
+step "issue #17: NIXPM_ALLOW_UNFREE grammar through the CLI"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=tru NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello neovim 2>&1)"; rc=$?
+ck "$rc" 0 "tru: treated as off, installs succeed"
+ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
+  "tru: exactly one warning naming the bad value, even across two packages"
+printf '%s\n' "$r" | awk '/not recognised/{w=NR} /Installing hello/{i=NR} END { exit !(w && i && w<i) }' \
+  && ck ok ok "tru: the warning precedes the first install (pins the hoisted install-entry call)" \
+  || ck "$r" "warn-order" "warning order vs install"
+ck "$(grep -c 'profile install' "$TMP/log")" 2 "tru: the second package still installed after the warning"
+ck "$(grep -c -- '--impure' "$TMP/log")" 0 "tru: no nix call got --impure"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
+  && grep -qx "$NIXPREFIX profile install nixpkgs#neovim" "$TMP/log" \
+  && ck ok ok "tru: both installs used the exact off argv" || ck "$(cat "$TMP/log")" off-lines "tru install argv"
+ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+  "tru: every nix call ran without NIXPKGS_ALLOW_UNFREE"
+: > "$TMP/log"
+r="$(NIXPM_ALLOW_UNFREE=YES NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello neovim 2>&1)"; rc=$?
+ck "$rc" 0 "YES: installs succeed"
+ck "$(printf '%s\n' "$r" | grep -c 'not recognised')" 0 "YES: no warning"
+grep -qx "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" \
+  && grep -qx "$NIXPREFIX profile install nixpkgs#neovim --impure" "$TMP/log" \
+  && ck ok ok "YES: both installs appended --impure" || ck "$(cat "$TMP/log")" on-lines "YES install argv"
+grep -A1 -xF "$NIXPREFIX profile install nixpkgs#hello --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && grep -A1 -xF "$NIXPREFIX profile install nixpkgs#neovim --impure" "$TMP/log" | grep -qx 'env NIXPKGS_ALLOW_UNFREE=1' \
+  && ck ok ok "YES: every install call saw NIXPKGS_ALLOW_UNFREE=1" || ck "$(cat "$TMP/log")" env1 "YES install env"
+for v in '' false no 0 off; do
+  : > "$TMP/log"
+  r="$(NIXPM_ALLOW_UNFREE="$v" NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+  ck "$rc" 0 "value '${v:-<empty>}': rc=0"
+  ck "$(printf '%s\n' "$r" | grep -c 'not recognised')" 0 "value '${v:-<empty>}': silent off"
+  grep -qx "$NIXPREFIX profile install nixpkgs#hello" "$TMP/log" \
+    && ck ok ok "value '${v:-<empty>}': exact off argv" || ck "$(cat "$TMP/log")" off-line "value '${v:-<empty>}' argv"
+  ck "$(grep -c 'env NIXPKGS_ALLOW_UNFREE=<unset>' "$TMP/log")" "$(grep -c '^nix ' "$TMP/log")" \
+    "value '${v:-<empty>}': no allow var reached nix"
+done
+
+
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" info nosuchpkg 2>&1)"; rc=$?
+ck "$rc" 1 "v2 info missing pkg rc=1"
+ck "$(grep -c 'eval' "$TMP/log")" 1 "v2 info tries EXACTLY ONE eval (channel fallback skipped)"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 info makes ZERO nix-env/nix-channel calls" || ck ok ok "no nix-env last resort on v2"
+
+# Path-install shape: elements keyed by NAME with only
+# {active,priority,storePaths} — no name/attrPath/originalUrl fields. This is
+# NOT the flake shape; issue #18's raw-attrPath display hid behind exactly
+# that mix-up.
+VP3="$TMP/v3prof"; mkdir -p "$VP3" "$TMP/v3store/xyz-profile"
+ln -s "$TMP/v3store/xyz-profile" "$VP3/profile"
+cat > "$TMP/plist3" <<'EOF'
+{"version":3,"elements":{"hello":{"active":true,"priority":5,"storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"]},"neovim":{"active":true,"priority":5,"storePaths":["/nix/store/bbbaenevimstorehash0000-neovim-0.10.0-bin"]}}}
+EOF
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 0 "schema-v3 list rc=0"
+printf '%s' "$r" | grep -q hello && printf '%s' "$r" | grep -q neovim && ck ok ok "schema-v3 names come from element keys" || ck "$r" "hello+neovim" "schema-v3 names"
+printf '%s' "$r" | grep -q '/nix/store/' && ck "$r" "no-store-path-leak" "schema-v3 list keeps the store path out of the name column" || ck ok ok "schema-v3 list columns do not shift (no store path in the name column)"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "schema-v3 list makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on schema-v3 list"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP3" NIXPM_TEST_PLIST="$TMP/plist3" run "$V2P" remove neovim 2>&1)"; rc=$?
+ck "$rc" 0 "schema-v3 remove rc=0"
+grep -q 'profile remove neovim' "$TMP/log" && ck ok ok "schema-v3 remove uses the string key" || ck "$(cat "$TMP/log")" "profile-remove-neovim" "schema-v3 remove key"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "schema-v3 remove makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on schema-v3 remove"
+
+# ===== issue #18: v2 list/apps display (card rev 11) =====
+# The fixtures below deliberately pin DIFFERENT `nix profile list --json`
+# shapes: a flake element (key + attrPath, no name), a path install (key
+# only), numeric index keys, and a converted profile. The old suite pinned
+# one shape, which is how the raw-attrPath display survived green.
+v2l(){ NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$1" run "$V2P" list 2>&1; }
+v2a(){ NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$1" run "$V2P" apps 2>&1; }
+
+step "issue #18: v2 list — display name chain"
+cat > "$TMP/plist.flake" <<'EOF'
+{"version":3,"elements":{"filelight":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.kdePackages.filelight","originalUrl":"flake:nixpkgs","storePaths":["/nix/store/aaaafilelight-26.08.3"]},"hello":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.hello","originalUrl":"flake:nixpkgs","storePaths":["/nix/store/bbbbhello-2.12.1"]}}}
+EOF
+: > "$TMP/log"
+r="$(v2l "$TMP/plist.flake")"; rc=$?
+ck "$rc" 0 "flake-shape list rc=0"
+printf '%s\n' "$r" | grep -qE '^  kdePackages\.filelight +26\.08\.3$' \
+  && ck ok ok "qualified name column: kdePackages.filelight at its version" \
+  || ck "$r" "qualified" "qualified display name"
+printf '%s\n' "$r" | grep -q 'x86_64-linux' \
+  && ck "$r" "no-raw-attrpath" "raw attrPath leaked into the output" \
+  || ck ok ok "no x86_64-linux anywhere in the output"
+printf '%s\n' "$r" | grep -qE '^  hello +2\.12\.1$' \
+  && ck ok ok "plain attrPath tail renders as the name" || ck "$r" "hello" "hello row"
+ck "$(grep -c 'profile list --json' "$TMP/log")" 1 "list reads profile list --json exactly once"
+
+cat > "$TMP/plist.hashref" <<'EOF'
+{"version":3,"elements":{"hello":{"active":true,"priority":5,"attrPath":"nixpkgs#legacyPackages.x86_64-linux.hello","storePaths":["/nix/store/bbbbhello-2.12.1"]}}}
+EOF
+r="$(v2l "$TMP/plist.hashref")"
+printf '%s\n' "$r" | grep -qE '^  hello +2\.12\.1$' \
+  && ck ok ok "flake-ref attrPath: # prefix dropped, then the output prefix" \
+  || ck "$r" "hash-ref" "flake-ref branch"
+printf '%s\n' "$r" | grep -q 'nixpkgs#' \
+  && ck "$r" "no-flake-ref" "raw flake-ref prefix leaked" || ck ok ok "flake-ref prefix never displayed"
+
+cat > "$TMP/plist.prec" <<'EOF'
+{"version":3,"elements":{"orig":{"active":true,"priority":5,"name":"renamed","attrPath":"legacyPackages.x86_64-linux.original","storePaths":["/nix/store/ccccc-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.prec")"
+printf '%s\n' "$r" | grep -qE '^  original +1\.0$' \
+  && ck ok ok "attrPath beats a non-empty name field" || ck "$r" "original" "attrPath precedence"
+printf '%s\n' "$r" | grep -q 'renamed' \
+  && ck "$r" "no-name-wins" "name field shadowed attrPath" || ck ok ok "name field does not shadow attrPath"
+
+cat > "$TMP/plist.pathinst" <<'EOF'
+{"version":3,"elements":{"age":{"active":true,"priority":5,"storePaths":["/nix/store/aaaaage-1.2.1"]}}}
+EOF
+r="$(v2l "$TMP/plist.pathinst")"
+printf '%s\n' "$r" | grep -qE '^  age +1\.2\.1$' \
+  && ck ok ok "path install displays its element key (age)" || ck "$r" "age" "path-install display"
+
+cat > "$TMP/plist.emptyattr" <<'EOF'
+{"version":3,"elements":{"k1":{"active":true,"priority":5,"name":"namedfallback","attrPath":"","storePaths":["/nix/store/ddddf-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.emptyattr")"
+printf '%s\n' "$r" | grep -qE '^  namedfallback +1\.0$' \
+  && ck ok ok "empty attrPath string falls through to name" || ck "$r" "namedfallback" "empty-attrPath fallback"
+
+cat > "$TMP/plist.postempty" <<'EOF'
+{"version":3,"elements":{"postempty":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.","storePaths":["/nix/store/eeeeg-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.postempty")"
+printf '%s\n' "$r" | grep -qE '^  postempty +1\.0$' \
+  && ck ok ok "attrPath stripped to nothing falls through to the key" || ck "$r" "postempty" "post-transform-empty fallback"
+
+cat > "$TMP/plist.noprefix" <<'EOF'
+{"version":3,"elements":{"req":{"active":true,"priority":5,"attrPath":"python3Packages.requests","storePaths":["/nix/store/fffff-2.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.noprefix")"
+printf '%s\n' "$r" | grep -qE '^  python3Packages\.requests +2\.0$' \
+  && ck ok ok "non-prefixed attrPath displays whole (python3Packages.requests)" \
+  || ck "$r" "no-prefix" "non-prefixed attrPath"
+
+step "issue #18: v2 list — sort, padding, numeric index column"
+cat > "$TMP/plist.pad" <<'EOF'
+{"version":3,"elements":{"vllm":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.python313Packages.vllm","storePaths":["/nix/store/aaaavllm-0.32.0"]},"llama-cpp":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.llama-cpp","storePaths":["/nix/store/bbbllamacpp-5000"]},"gearlever":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.gearlever","storePaths":["/nix/store/cccgearlever-4.6.2"]},"filelight":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.kdePackages.filelight","storePaths":["/nix/store/ddddfilelight-26.08.3"]}}}
+EOF
+: > "$TMP/log"
+r="$(v2l "$TMP/plist.pad")"; rc=$?
+ck "$rc" 0 "padding fixture list rc=0"
+printf '%s\n' "$r" | awk '/^  / { if (substr($0,28,1) !~ /[0-9]/) bad=1 } END { exit bad }' \
+  && ck ok ok "version starts at column 28 (24-wide name field + one separator)" \
+  || ck "$r" "col28" "column-28 pin"
+printf '%s\n' "$r" | awk '/^  gearlever /{g=NR} /^  kdePackages\.filelight /{k=NR} /^  llama-cpp /{l=NR} /^  python313Packages\.vllm /{v=NR} END { exit !(g && k && l && v && g<k && k<l && l<v) }' \
+  && ck ok ok "sorted by display name despite payload order (gearlever < kdePackages.filelight < llama-cpp < ...vllm)" \
+  || ck "$r" "sorted" "display-name sort"
+ck "$(grep -c 'profile list --json' "$TMP/log")" 1 "padding run reads profile list --json exactly once"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Installed Nix packages')" 1 "v2 list header printed exactly once"
+
+cat > "$TMP/plist.empty.pad" <<'EOF'
+{"version":3,"elements":{"ghostwithlongname":{"active":true,"priority":5,"storePaths":[]},"hi":{"active":true,"priority":5,"storePaths":[]},"filelight":{"active":true,"priority":5,"storePaths":["/nix/store/aaaafilelight-26.08.3"]}}}
+EOF
+r="$(v2l "$TMP/plist.empty.pad")"
+printf '%s\n' "$r" | grep -qxF '  ghostwithlongname' \
+  && ck ok ok "empty storePath row prints the name bare (ghostwithlongname)" || ck "$r" "ghost" "unpadded long row"
+printf '%s\n' "$r" | grep -qxF '  hi' \
+  && ck ok ok "empty storePath row has no version field or trailing space" || ck "$r" "hi" "unpadded short row"
+printf '%s\n' "$r" | grep -qE '^  filelight {3}26\.08\.3$' \
+  && ck ok ok "unpadded rows are excluded from the padding width (filelight keeps 3 spaces)" \
+  || ck "$r" "width-exclusion" "padding width excludes empty-storePath rows"
+
+cat > "$TMP/plist-num" <<'EOF'
+{"version":1,"elements":{"9223372036854775807":{"active":true,"name":"hello2","storePaths":["/nix/store/aaaahello2-1.0","/nix/store/bbbbhello2-1.0-man"]},"3221225472":{"active":true,"name":"neovim","storePaths":["/nix/store/cccneovim-0.10.0"]},"777":{"active":true,"storePaths":["/nix/store/ddddd-9.9"]},"python313Packages.vllm":{"active":true,"attrPath":"legacyPackages.x86_64-linux.python313Packages.vllm","storePaths":["/nix/store/eeeevllm-0.32.0"]}}}
+EOF
+r="$(v2l "$TMP/plist-num")"; rc=$?
+ck "$rc" 0 "numeric-key fixture rc=0"
+printf '%s\n' "$r" | grep -qF 'Installed Nix packages (4):' \
+  && ck ok ok "header counts ELEMENTS (4), not storePaths (5)" || ck "$r" "count-4" "element count"
+printf '%s\n' "$r" | grep -qE '^  9223372036854775807 {2}hello2 +1\.0$' \
+  && ck ok ok "19-digit index keeps its own width: exactly two spaces before the name" \
+  || ck "$r" "index-width" "index width from numeric keys only"
+printf '%s\n' "$r" | awk '$1=="3221225472"{ok=($2=="neovim")} END { exit !ok }' \
+  && ck ok ok "numeric row carries key then display name" || ck "$r" "num-cols" "numeric columns"
+printf '%s\n' "$r" | awk '$1=="777"{ok=($2=="?")} END { exit !ok }' \
+  && ck ok ok "unnamed numeric element renders '?'" || ck "$r" "num-?" "numeric fallback"
+printf '%s\n' "$r" | awk '$1=="python313Packages.vllm"{ok=($2=="0.32.0")} END { exit !ok }' \
+  && ck ok ok "string-key row still shares the same pipeline" || ck "$r" "str-cols" "string row columns"
+printf '%s\n' "$r" | awk '/^  / && $1 ~ /^[0-9]+$/ { p=index($0,$NF); if (f=="") f=p; else if (p!=f) bad=1 } END { exit bad }' \
+  && ck ok ok "numeric-row version columns align with each other" || ck "$r" "num-align" "numeric alignment"
+
+cat > "$TMP/plist-small" <<'EOF'
+{"version":1,"elements":{"1":{"active":true,"name":"one","storePaths":["/nix/store/aaaone-1.0"]},"2":{"active":true,"name":"two","storePaths":["/nix/store/bbbtwo-2.0"]},"3":{"active":true,"name":"three","storePaths":["/nix/store/cccthree-3.0"]}}}
+EOF
+r="$(v2l "$TMP/plist-small")"
+printf '%s\n' "$r" | grep -qF 'Installed Nix packages (3):' \
+  && ck ok ok "small-index fixture header (3):" || ck "$r" "count-3" "small-index count"
+printf '%s\n' "$r" | grep -qE '^  1 {5}[^ ]' \
+  && ck ok ok "index field floors at 4 wide (five spaces after '1')" || ck "$r" "index-floor" "4-wide index floor"
+
+cat > "$TMP/plist.mixedcase" <<'EOF'
+{"version":3,"elements":{"OpenTabletDriver":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.OpenTabletDriver","storePaths":["/nix/store/aaaotd-0.6.8.1"]},"ninja":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.ninja","storePaths":["/nix/store/bbbninja-1.13.1"]},"fopen":{"active":true,"priority":5,"attrPath":"legacyPackages.x86_64-linux.fopen","storePaths":["/nix/store/cccfopen-1.0"]}}}
+EOF
+r="$(v2l "$TMP/plist.mixedcase")"
+printf '%s\n' "$r" | awk '/^  OpenTabletDriver /{o=NR} /^  ninja /{n=NR} END { exit !(o && n && n<o) }' \
+  && ck ok ok "list sort is case-insensitive: OpenTabletDriver after ninja despite payload order" \
+  || ck "$r" "list-case-sort" "list mixed-case sort"
+printf '%s\n' "$r" | awk '/^  /{if (!first) first=$1} END { exit !(first=="fopen") }' \
+  && ck ok ok "payload-first OpenTabletDriver is not the first rendered row" \
+  || ck "$r" "not-first" "payload order leaked into the list"
+
+step "issue #18: v2 apps — rows, suffixes, dedupe, sort"
+mkdir -p "$TMP/apps1"
+mkdir -p "$TMP/apps1/store-filelight/share/applications"
+: > "$TMP/apps1/store-filelight/share/applications/org.kde.filelight.desktop"
+: > "$TMP/apps1/store-filelight/share/applications/it.mijorus.gearlever.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"kdesuite\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/apps1/store-filelight\"]}}}" > "$TMP/plist.apps1"
+: > "$TMP/log"
+r="$(v2a "$TMP/plist.apps1")"; rc=$?
+ck "$rc" 0 "apps exact-rows rc=0"
+printf '%s\n' "$r" | grep -qxF '  filelight   org.kde.filelight' \
+  && ck ok ok "exact apps row, id column derived from the payload max" || ck "$r" "apps-row-1" "apps exact row"
+printf '%s\n' "$r" | grep -qxF '  gearlever   it.mijorus.gearlever' \
+  && ck ok ok "second exact apps row" || ck "$r" "apps-row-2" "apps second row"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Apps:')" 1 "v2 apps header printed exactly once"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Installed packages with')" 0 "v1 apps header never leaks on v2"
+ck "$(grep -c 'profile list --json' "$TMP/log")" 1 "apps reads profile list --json exactly once"
+
+mkdir -p "$TMP/apps6/store/share/applications"
+for i in one two three four five six; do : > "$TMP/apps6/store/share/applications/org.example.$i.desktop"; done
+printf '%s\n' "{\"version\":3,\"elements\":{\"sixpkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/apps6/store\"]}}}" > "$TMP/plist.apps6"
+r="$(v2a "$TMP/plist.apps6")"
+ck "$(printf '%s\n' "$r" | grep -c '^  ')" 6 "one line per app: the 5-entry cap is gone"
+
+mkdir -p "$TMP/appsnull/store-a/share/applications" "$TMP/appsnull/store-b/share/applications"
+: > "$TMP/appsnull/store-a/share/applications/com.foo.bar.desktop"
+: > "$TMP/appsnull/store-b/share/applications/net.baz.bar.desktop"
+printf '%s\n' "{\"version\":1,\"elements\":{\"com.foo.bar\":{\"active\":true,\"name\":null,\"attrPath\":null,\"storePaths\":[\"$TMP/appsnull/store-a\"]},\"12345\":{\"active\":true,\"storePaths\":[\"$TMP/appsnull/store-b\"]}}}" > "$TMP/plist.appsnull"
+r="$(v2a "$TMP/plist.appsnull")"
+printf '%s\n' "$r" | grep -qE '^  bar +net\.baz\.bar \(\?\)$' \
+  && ck ok ok "numeric-key owner with no name renders the (?) suffix" || ck "$r" "apps-?" "apps (?) suffix"
+printf '%s\n' "$r" | grep -qE '^  bar +com\.foo\.bar \(com\.foo\.bar\)$' \
+  && ck ok ok "string-key owner with no name renders its key in the suffix" || ck "$r" "apps-key-suffix" "apps key suffix"
+
+mkdir -p "$TMP/appsq/store-a/share/applications" "$TMP/appsq/store-b/share/applications"
+: > "$TMP/appsq/store-a/share/applications/org.kde.kdePackages.qttools.desktop"
+: > "$TMP/appsq/store-b/share/applications/org.kde.qttools.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"qttoolspkg\":{\"active\":true,\"priority\":5,\"attrPath\":\"legacyPackages.x86_64-linux.kdePackages.qttools\",\"storePaths\":[\"$TMP/appsq/store-a\"]},\"qttools2\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsq/store-b\"]}}}" > "$TMP/plist.appsq"
+r="$(v2a "$TMP/plist.appsq")"
+printf '%s\n' "$r" | grep -qE '\(kdePackages\.qttools\)$' \
+  && ck ok ok "attrPath owner suffix is the displayed package name" || ck "$r" "qttools-suffix" "attrPath suffix"
+printf '%s\n' "$r" | grep -qE '\(qttools2\)$' \
+  && ck ok ok "key-only owner suffix is its element key" || ck "$r" "qttools2-suffix" "key suffix"
+
+mkdir -p "$TMP/appsdup/zeta/share/applications" "$TMP/appsdup/alpha/share/applications" "$TMP/appsdup/other/share/applications"
+: > "$TMP/appsdup/zeta/share/applications/org.example.dup.desktop"
+: > "$TMP/appsdup/alpha/share/applications/org.example.dup.desktop"
+: > "$TMP/appsdup/other/share/applications/net.other.dup.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"zeta-pkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsdup/zeta\"]},\"alpha-pkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsdup/alpha\"]},\"com.other\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsdup/other\"]}}}" > "$TMP/plist.appsdup"
+r="$(v2a "$TMP/plist.appsdup")"
+ck "$(printf '%s\n' "$r" | grep -c '^  dup ')" 2 "identical desktop id deduped to one row (2 rows total)"
+printf '%s\n' "$r" | grep -qE '^  dup +org\.example\.dup \(zeta-pkg\)$' \
+  && ck ok ok "dedupe keeps the FIRST owner in payload order (zeta-pkg)" || ck "$r" "dedupe-owner" "dedupe owner"
+printf '%s\n' "$r" | grep -q '(alpha-pkg)' \
+  && ck "$r" "no-alpha" "alpha-pkg survived the id dedupe" || ck ok ok "dropped duplicate never names its owner"
+ck "$(printf '%s\n' "$r" | grep -c 'Skipping duplicate')" 0 "the old 'Skipping duplicate' info line is gone"
+printf '%s\n' "$r" | awk '/^  dup +net\.other\.dup /{n=NR} /^  dup +org\.example\.dup /{o=NR} END { exit !(n && o && n<o) }' \
+  && ck ok ok "apps rows sorted by name then id (net.other.dup before org.example.dup)" || ck "$r" "apps-sort" "apps row order"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Apps:')" 1 "v2 apps header printed exactly once (dedupe run)"
+ck "$(printf '%s\n' "$r" | grep -c '^==> Installed packages with')" 0 "v1 apps header never leaks (dedupe run)"
+
+mkdir -p "$TMP/apps2out/empty" "$TMP/apps2out/store/share/applications"
+: > "$TMP/apps2out/store/share/applications/org.example.twoout.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"twooutpkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/apps2out/empty\",\"$TMP/apps2out/store\"]}}}" > "$TMP/plist.apps2out"
+r="$(v2a "$TMP/plist.apps2out")"
+printf '%s\n' "$r" | grep -qE '^  twoout +org\.example\.twoout$' \
+  && ck ok ok "all storePaths of an element are still scanned (second one here)" || ck "$r" "two-outputs" "multi-storePath scan"
+
+mkdir -p "$TMP/appsemptyname/store/share/applications"
+: > "$TMP/appsemptyname/store/share/applications/foo..desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"oddid\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsemptyname/store\"]}}}" > "$TMP/plist.appsemptyname"
+r="$(v2a "$TMP/plist.appsemptyname")"; rc=$?
+ck "$rc" 0 "apps survives a desktop id whose last dot segment is empty (rc=0)"
+printf '%s\n' "$r" | grep -qxF '  foo.   foo.' \
+  && ck ok ok "empty last segment falls back to the id; the row still renders" || ck "$r" "empty-segment" "empty last segment row"
+
+mkdir -p "$TMP/appsmix/store/share/applications"
+: > "$TMP/appsmix/store/share/applications/com.github.OpenTabletDriver.desktop"
+: > "$TMP/appsmix/store/share/applications/it.mijorus.gearlever.desktop"
+printf '%s\n' "{\"version\":3,\"elements\":{\"mixpkg\":{\"active\":true,\"priority\":5,\"storePaths\":[\"$TMP/appsmix/store\"]}}}" > "$TMP/plist.appsmix"
+r="$(v2a "$TMP/plist.appsmix")"
+printf '%s\n' "$r" | awk '/^  OpenTabletDriver /{o=NR} /^  gearlever /{g=NR} END { exit !(o && g && g<o) }' \
+  && ck ok ok "apps sort is case-insensitive: gearlever before OpenTabletDriver" || ck "$r" "apps-case-sort" "apps mixed-case sort"
+
+step "issue #18: v2 list/apps — failed read and empty profile"
+printf '%s\n' '{"version":3,"elements":{}}' > "$TMP/plist.emptyprof"
+r="$(v2l "$TMP/plist.emptyprof")"; rc=$?
+ck "$rc" 0 "successful empty profile: list rc=0"
+printf '%s\n' "$r" | grep -qF 'Installed Nix packages (0):' \
+  && ck ok ok "successful empty profile prints (0):" || ck "$r" "zero" "empty profile header"
+r="$(v2a "$TMP/plist.emptyprof")"; rc=$?
+ck "$rc" 0 "successful empty profile: apps rc=0"
+printf '%s\n' "$r" | grep -q '^==> Apps:' \
+  && ck ok ok "empty apps still prints the Apps: header" || ck "$r" "apps-header" "Apps header"
+printf '%s\n' "$r" | grep -q 'No installed Nix packages ship .desktop files.' \
+  && ck ok ok "empty apps keeps the existing warn" || ck "$r" "apps-warn" "apps warn"
+
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST_FAIL=1 run "$V2P" list 2>"$TMP/e.list")"; rc=$?
+[[ $rc -ne 0 ]] && ck nonzero nonzero "failing list read: rc != 0 (got $rc)" || ck "$rc" nonzero "failing list rc"
+[[ -z "$r" ]] && ck empty empty "failing list read: stdout is empty (no header, no rows)" || ck "$r" empty "failing list stdout"
+grep -q 'error: simulated profile list failure' "$TMP/e.list" \
+  && ck ok ok "failing list read: nix's stderr reaches the user" || ck "$(cat "$TMP/e.list")" "stderr" "list stderr"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST_FAIL=1 run "$V2P" apps 2>"$TMP/e.apps")"; rc=$?
+[[ $rc -ne 0 ]] && ck nonzero nonzero "failing apps read: rc != 0 (got $rc)" || ck "$rc" nonzero "failing apps rc"
+[[ -z "$r" ]] && ck empty empty "failing apps read: stdout is empty (no header, no warn)" || ck "$r" empty "failing apps stdout"
+grep -q 'error: simulated profile list failure' "$TMP/e.apps" \
+  && ck ok ok "failing apps read: nix's stderr reaches the user" || ck "$(cat "$TMP/e.apps")" "stderr" "apps stderr"
+
+step "issue #18: v1 list/apps golden (byte-identical)"
+VP1="$TMP/v1prof"; mkdir -p "$VP1" "$TMP/v1store/pkgs-user-environment"
+ln -s "$TMP/v1store/pkgs-user-environment" "$VP1/profile"
+mkdir -p "$TMP/v1apps/store/share/applications"
+: > "$TMP/v1apps/store/share/applications/geany.desktop"
+cat > "$TMP/shim/nix-env" <<EOF
+#!/bin/bash
+echo "nix-env \$*" >> "$TMP/log"
+if [[ "\${1:-}" == "-q" && "\${2:-}" == "--out-path" ]]; then
+  echo "v1pkg-1.0 $TMP/v1apps/store"
+else
+  printf 'hello-2.12.1\nneovim-0.10.0\n'
+fi
+exit 0
+EOF
+chmod +x "$TMP/shim/nix-env"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 0 "v1 list golden rc=0"
+ck "$r" "$(printf '%s\n' '==> Installed Nix packages:' 'hello-2.12.1' 'neovim-0.10.0')" "v1 list output is byte-identical (header before the nix-env call)"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" apps 2>&1)"; rc=$?
+ck "$rc" 0 "v1 apps golden rc=0"
+ck "$r" "$(printf '%s\n' '==> Installed packages with .desktop files:' 'v1pkg-1.0' '  geany.desktop')" "v1 apps output is byte-identical"
+
+cat > "$TMP/shim/nix-env" <<EOF
+#!/bin/bash
+exit 3
+EOF
+chmod +x "$TMP/shim/nix-env"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" list 2>&1)"; rc=$?
+ck "$rc" 3 "v1 list passes nix-env's rc through (3)"
+ck "$r" '==> Installed Nix packages:' "v1 header prints BEFORE the nix-env call (failure-path byte identity)"
+
 step "R6 --no-restart both spellings"
 cat > "$TMP/shim/nix-env" <<EOF
 #!/bin/bash
@@ -222,6 +1090,80 @@ grep -q 'hello' "$TMP/log" && ck ok ok "install ran with hello" || ck "$(cat "$T
 : > "$TMP/log"
 run "$TMP/shim:$NONIXPATH" install --no-restart hello >"$TMP/i2" 2>&1
 grep -q -- '--no-restart' "$TMP/log" && ck "$(cat "$TMP/log")" "stripped" "pre-spelling flag leaked" || ck ok ok "install --no-restart hello: flag stripped"
+
+# ---------- installer units (scripts/install.sh; shimmed curl, no network) ----------
+# Issues #8 and #9: the installer must fetch the release assets, stage the
+# payload to a temp file inside DESTDIR, and verify SHA256SUMS before it can
+# land on PATH. The shim curl answers only the two release-asset URLs.
+step "installer: stages and checksum-verifies the release asset (#8, #9)"
+mkdir -p "$TMP/rel"
+printf '#!/bin/bash\necho payload\n' > "$TMP/rel/payload"
+sha256sum "$TMP/rel/payload" | awk '{print $1 "  nixpm"}' > "$TMP/rel/sums"
+cat > "$TMP/shim/curl" <<EOF
+#!/bin/bash
+# Fake the release endpoints: the URL picks the fixture, -o the destination.
+out=""; url=""; pending=0
+for a in "\$@"; do
+  if [[ \$pending -eq 1 ]]; then out="\$a"; pending=0; continue; fi
+  if [[ "\$a" == "-o" ]]; then pending=1; continue; fi
+  [[ "\$a" == https:* ]] && url="\$a"
+done
+echo "\$url" >> "$TMP/curllog"
+case "\$url" in
+  */releases/latest) printf 'Location: https://github.com/strtPath/nixpm/releases/tag/v0.0.0-test\r\n' ;;
+  */nixpm)      cp "$TMP/rel/payload" "\$out" ;;
+  */SHA256SUMS) cp "$TMP/rel/sums" "\$out" ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod +x "$TMP/shim/curl"
+runinstall(){ PATH="$TMP/shim:$TMP/corebin" PREFIX="$TMP/pfx" "$BASH" "$REPO/scripts/install.sh" >"$TMP/ins.out" 2>&1; }
+
+: > "$TMP/curllog"
+runinstall; rc=$?
+ck "$rc" 0 "install rc=0"
+grep -qF '/releases/download/v0.0.0-test/nixpm' "$TMP/curllog" \
+  && grep -qF '/releases/download/v0.0.0-test/SHA256SUMS' "$TMP/curllog" \
+  && ck ok ok "both assets fetched from one resolved tag" || ck "$(cat "$TMP/curllog")" "tagged-urls" "tagged assets"
+[[ "$(grep -c '/releases/latest$' "$TMP/curllog")" == 1 ]] && ck ok ok "tag resolved exactly once" || ck "$(cat "$TMP/curllog")" "one-resolution" "single resolution"
+grep -q 'raw.githubusercontent' "$TMP/curllog" && ck "$(cat "$TMP/curllog")" "no-main-head" "no fetch from main head" || ck ok ok "no fetch from main head"
+cmp -s "$TMP/rel/payload" "$TMP/pfx/bin/nixpm" && ck ok ok "installed bytes match release payload" || ck miss ok "payload bytes"
+[[ "$(find "$TMP/pfx/bin" -name '.nixpm-install.*' | wc -l)" == 0 ]] && ck ok ok "staging dir cleaned" || ck leftovers clean "staging cleaned"
+
+step "installer refuses a payload that fails SHA256SUMS, leaves nothing"
+printf '#!/bin/bash\necho tampered\n' > "$TMP/rel/payload"
+rm -rf "$TMP/pfx"
+runinstall; rc=$?
+[[ $rc -ne 0 ]] && ck nonzero nonzero "tampered payload refused (rc=$rc)" || ck "$rc" "nonzero" "tamper refused"
+[[ ! -e "$TMP/pfx/bin/nixpm" ]] && ck ok ok "nothing on PATH after refusal" || ck present absent "no partial install"
+[[ "$(find "$TMP/pfx/bin" -name '.nixpm-install.*' | wc -l)" == 0 ]] && ck ok ok "staging cleaned after refusal" || ck leftovers clean "staging cleaned after refusal"
+
+step "installer checksum paths: shasum fallback, and neither tool refuses"
+# Greptile #2: sha256sum is always present in the farm, so the shasum branch
+# (macOS) and the no-tool refusal never ran. nosum is the farm minus
+# sha256sum; the shasum shim delegates to the real host tool by absolute
+# path so only install.sh's branch selection changes.
+mkdir -p "$TMP/nosum"
+for l in "$TMP/corebin"/*; do
+  [[ "${l##*/}" == sha256sum ]] || ln -s "$l" "$TMP/nosum/"
+done
+printf '#!/bin/bash\necho payload\n' > "$TMP/rel/payload"
+cat > "$TMP/shim/shasum" <<EOF
+#!/bin/bash
+[[ "\${1:-}" == "-a" ]] && shift 2
+exec "$(command -v sha256sum)" "\$@"
+EOF
+chmod +x "$TMP/shim/shasum"
+rm -rf "$TMP/pfx"
+PATH="$TMP/shim:$TMP/nosum" PREFIX="$TMP/pfx" "$BASH" "$REPO/scripts/install.sh" >"$TMP/i2.out" 2>&1; rc=$?
+ck "$rc" 0 "shasum fallback installs (rc=$rc)"
+cmp -s "$TMP/rel/payload" "$TMP/pfx/bin/nixpm" && ck ok ok "shasum path bytes match" || ck miss ok "shasum bytes"
+rm -f "$TMP/shim/shasum"
+rm -rf "$TMP/pfx"
+PATH="$TMP/shim:$TMP/nosum" PREFIX="$TMP/pfx" "$BASH" "$REPO/scripts/install.sh" >"$TMP/i3.out" 2>&1; rc=$?
+[[ $rc -ne 0 ]] && ck nonzero nonzero "no checksum tool refuses (rc=$rc)" || ck "$rc" "nonzero" "no-tool refusal"
+grep -qi 'refusing' "$TMP/i3.out" && ck ok ok "refusal explains itself" || ck "$(cat "$TMP/i3.out")" "refusal-msg" "refusal message"
+[[ ! -e "$TMP/pfx/bin/nixpm" ]] && ck ok ok "nothing installed without a checksum tool" || ck present absent "no-tool partial"
 
 step "R10 bash guard present"
 grep -q 'requires bash >= 4' "$NIXPM" && ck ok ok "startup guard present" || ck miss ok "guard"

@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.4.0
+
+nixpm learned to read and write the modern `nix profile` backend, so it
+keeps working on machines where `nix-env` and `nix-channel` are deprecated
+(issue #13).
+
+- The backend is picked once per run from what `$XDG_STATE_HOME/nix/profiles/profile`
+  actually resolves to: a `*-user-environment` store path means nix-env,
+  a `*-profile` store path means nix profile. Only a machine with no
+  profile link at all falls back to asking `nix --version`.
+- `install`, `remove`, `list`, `list-derivations`, `upgrade`, `update`,
+  `apps` and `info` all dispatch per backend. On v2 the verbs speak
+  `nix profile`, and nothing anywhere calls `nix-env` or `nix-channel`.
+- `update` on v2 pins nixpkgs through `nix registry pin` (a locked flake
+  tarball), with one automatic remove-and-repin if the registry holds a
+  stale locked entry. A channel name in `NIXPM_NIXPKGS` now fails up
+  front on v2 with a message naming the fix.
+- `info` on v2 treats the flake registry as the only source of truth:
+  no channel-import fallback, no `nix-env -qaA` last resort.
+- `upgrade`/`update` no longer die silently on v2 when the dry run finds
+  nothing to do (or fails): the summary renderer survives an empty
+  input, a failed nix call now warns with its exit code, and a full run
+  that found nothing says so — but only when every installed element is
+  flake-sourced, because nix skipped the rest (issue #16).
+- `list` and `apps` print the name you know a package by
+  (`kdePackages.filelight`, `python313Packages.vllm`) instead of the raw
+  attribute path, sorted by that name with the columns measured against the
+  longest one. Elements that only have a numeric profile index show `?`, and
+  `apps` lists one line per launcher — no more 5-entry cap — naming the
+  owning package when two desktop ids share a short name (issue #18).
+- Profiles holding an unfree package no longer wedge `update`/`upgrade`:
+  `NIXPM_ALLOW_UNFREE=true` (or `1`/`yes`) runs the four instantiating nix
+  calls with `NIXPKGS_ALLOW_UNFREE=1 … --impure`, which keeps the nixpkgs
+  pin intact but lets nix's licence assert pass (issue #17). A failed
+  upgrade now prints the tail block of nix's stderr — anchored on its last
+  `error:` line, capped at 12 lines — instead of discarding it, and when
+  the failure is the unfree assert it names the knob and the config file.
+
 ## v0.3.1
 
 Small machines can no longer be bricked by nixpm's own good intentions.

@@ -32,7 +32,7 @@ fi
 # ---------------------------------------------------------------------------
 # Hardcoded globals (override via config or env)
 # ---------------------------------------------------------------------------
-readonly NIXPM_VERSION="0.3.1"
+readonly NIXPM_VERSION="0.4.0"
 
 # ---------------------------------------------------------------------------
 # Configuration (sourced from file, optional)
@@ -44,6 +44,9 @@ NIXPM_CONFIG="${XDG_CONFIG_HOME}/nixpm/config"
 NIXPM_NIXPKGS="${NIXPM_NIXPKGS:-nixpkgs}"
 # true|false|auto  (auto=restart only if a supported DE/WM is detected)
 NIXPM_RESTART_MENU="${NIXPM_RESTART_MENU:-auto}"
+# true|1|yes = instantiate packages with NIXPKGS_ALLOW_UNFREE=1 --impure;
+# false|no|0|off = leave nix's licence policy alone (default).
+: "${NIXPM_ALLOW_UNFREE:=false}"
 : "${NIXPM_SEARCH_CACHE_DIR:="${XDG_CACHE_HOME:-$HOME/.cache}/nixpm"}"
 : "${NIXPM_SEARCH_TTL:=86400}"   # seconds an index may be reused before rebuild
 : "${NIXPM_SEARCH_WORKERS:=4}"   # eval workers (no-op on upstream nix, honoured by Determinate Nix)
@@ -178,18 +181,52 @@ _nix_x() {
       --extra-experimental-features flakes "$@"
 }
 
+# _nix_x for the verbs that force a derivation: install, upgrade, upgrade
+# --all and the upgrade dry run. With NIXPM_ALLOW_UNFREE on, the licence
+# assert sees NIXPKGS_ALLOW_UNFREE=1 and impure eval re-reads the user's
+# nixpkgs config; --impure must trail the subcommand (nix 2.36 rejects it
+# among the leading feature flags). Everything else (search, eval, profile
+# list, registry pin) only reads attributes/meta, which pure eval already
+# allows — do not route them here.
+
+# D2's recognition check, hoisted out of the helper so the warn is visible
+# before any caller redirects stderr: three of the four call sites run inside
+# _upgrade_run_v2, which captures stderr and prints only the last error block.
+# Verb entries call this first; _nix_x_unfree calls it on its off path so a
+# direct caller still warns once.
+_nix_unfree_check() {
+  local v="${NIXPM_ALLOW_UNFREE,,}"
+  [[ -z "$v" || "$v" =~ ^(1|true|yes|0|false|no|off)$ ]] && return 0
+  [[ -n "${_NIXPM_UNFREE_WARNED:-}" ]] && return 0
+  warn "NIXPM_ALLOW_UNFREE=${NIXPM_ALLOW_UNFREE} not recognised; treating as off"
+  _NIXPM_UNFREE_WARNED=1
+}
+
+_nix_x_unfree() {
+  local v="${NIXPM_ALLOW_UNFREE,,}"
+  if [[ "$v" =~ ^(1|true|yes)$ ]]; then
+    NIXPKGS_ALLOW_UNFREE=1 _nix_x "$@" --impure
+  elif [[ -z "$v" || "$v" =~ ^(0|false|no|off)$ ]]; then
+    _nix_x "$@"
+  else
+    _nix_unfree_check
+    _nix_x "$@"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Full-evaluation RAM gate (R3)
 #
-# Two nixpm operations evaluate the ENTIRE nixpkgs package set: the cold
-# search index build, and the full `nix-env -u` upgrade scan. On machines
+# Three nixpm operations evaluate the ENTIRE nixpkgs package set: the cold
+# search index build, the full `nix-env -u` upgrade scan, and `info`'s
+# metadata eval (nix resolves one attr through the whole set). On machines
 # below roughly 6GB that is not slow — it is fatal (observed on a clean 4GB
 # container: load 21, ssh dead, hypervisor reset needed). These commands
 # refuse below NIXPM_MIN_INDEX_MEM_MB; everything else (install/remove/list
 # of single packages) never full-evals and stays ungated.
 # ---------------------------------------------------------------------------
 
-# Effective memory in MB: MemAvailable when present (MemTotal otherwise, for
+# Effective memory in MiB: MemAvailable when present (MemTotal otherwise, for
 # old kernels), capped by any cgroup limit that applies (containers).
 # MemAvailable is the honest metric: the whole point of the gate is to avoid
 # an OOM freeze, and a loaded 8GB box does not have 8GB of headroom.
@@ -231,7 +268,7 @@ _full_eval_gate() {
     upgrade) hint="Upgrade packages one at a time — 'nixpm upgrade <name>' only touches that one." ;;
     *)       hint="Install packages directly by name — 'nixpm install <name>' instantiates only that one attr." ;;
   esac
-  err "Low-RAM mode: ${what} needs ~$(( (need + 1023) / 1024 ))GB of memory (found ${mem}MB) and can freeze this machine."
+  err "Low-RAM mode: ${what} needs ~$(( (need + 1023) / 1024 ))GiB of memory (found ${mem}MiB) and can freeze this machine."
   err "$hint"
   err "Or set NIXPM_MIN_INDEX_MEM_MB=0 to try anyway."
   return 1
@@ -296,6 +333,9 @@ _search_index_fresh() {
 # Build a local "all packages" index. Returns the path on success, 1 on failure.
 # Callers must pass the full-eval RAM gate first: this evaluates ALL of nixpkgs.
 _build_search_index() {
+  # The index builds straight from the flake registry on v2, so a channel
+  # name in NIXPM_NIXPKGS would fail deep inside nix. Refuse it up front.
+  if [[ "$(_backend)" == "v2" ]]; then _require_valid_nixpkgs_ref; fi
   mkdir -p "$NIXPM_SEARCH_CACHE_DIR" || return 1
   local path tmp rc hb=""
   path="$(_search_index_path)"
@@ -426,7 +466,7 @@ _term_cols() {
 
 # Nix user-profile directory (XDG state layout used by Nix 2.15+).
 _profile_dir() {
-  printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  printf '%s\n' "${NIXPM_PROFILE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles}"
 }
 
 # Resolve a symlink to its absolute target. GNU readlink -f isn't available on
@@ -462,6 +502,545 @@ _profile_generations() {
     size="$(_gen_closure_size "$(_realpath "$link")")"
     printf '%s\t%s\t%s\n' "$n" "$when" "$size"
   done | sort -n -t$'\t' -k1,1
+}
+
+# ---------------------------------------------------------------------------
+# Backend detection (issue #13: profiles created by `nix profile`)
+# ---------------------------------------------------------------------------
+# A user environment last touched by `nix profile` is unreadable to every
+# nix-env call, so the backend is decided once per invocation, after the nix
+# preflight and before any command dispatch:
+#   v1 = nix-env + nix-channel (resolved profile link ends -user-environment)
+#   v2 = nix profile + flake registry (ends -profile)
+# No link, or a resolution that fails outright (missing parent directory,
+# vanished store entry, a host without readlink/realpath/python3): UNKNOWN,
+# fall through to the version probe. nix >= 2.15 ships `nix profile`, so a
+# fresh modern box classifies v2 — classifying it v1 would create the
+# profile v1-style and strand the user the first time a stray `nix profile`
+# call converts it.
+NIXPM_BACKEND=""
+
+_detect_backend() {
+  local link target base nixver major minor
+  link="$(_profile_dir)/profile"
+  target="$(_realpath "$link")"
+  base="${target##*/}"
+  case "$base" in
+    *-user-environment) printf 'v1\n'; return 0 ;;
+    *-profile)          printf 'v2\n'; return 0 ;;
+  esac
+  # UNKNOWN link: probe the nix version. This must be a plain
+  # `nix --version` — never _nix_x: the extra-experimental flags exist for
+  # subcommands, not for --version.
+  nixver="$(nix --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)"
+  if [[ -n "$nixver" ]]; then
+    major="${nixver%%.*}"; minor="${nixver#*.}"
+    if (( 10#${major} > 2 || (10#${major} == 2 && 10#${minor} >= 15) )); then
+      printf 'v2\n'
+      return 0
+    fi
+  fi
+  printf 'v1\n'
+}
+
+# Read-only accessor: computes (and caches) the backend on first use so
+# sourced helper callers never depend on main() having probed.
+_backend() {
+  [[ -n "$NIXPM_BACKEND" ]] || NIXPM_BACKEND="$(_detect_backend)"
+  printf '%s' "$NIXPM_BACKEND"
+}
+
+# The v2 backend builds everything from the flake registry, so
+# NIXPM_NIXPKGS must be an indirect ref (`nixpkgs` or `nixpkgs/<branch>`).
+# A bare channel name would fail deep inside nix; refuse it up front with
+# the reason (the v1 nix-channel path keeps accepting channel names).
+_require_valid_nixpkgs_ref() {
+  if [[ "$NIXPM_NIXPKGS" != "nixpkgs" && "$NIXPM_NIXPKGS" != nixpkgs/* ]]; then
+    die "the v2 backend needs an indirect flake ref (nixpkgs or nixpkgs/<branch>), not a channel name: '${NIXPM_NIXPKGS}'"
+  fi
+}
+
+# NOTE: `nix profile` has no config-file equivalent of nix-env's profile
+# selection; every v2 verb targets nix's default profile. NIXPM_PROFILE_DIR
+# steers backend detection (and the v1 paths), not the v2 write verbs.
+_profile_list_json() {
+  if ! command -v jq >/dev/null 2>&1; then
+    die "the v2 (nix profile) backend requires 'jq' — install it yourself: nix profile install nixpkgs#jq"
+  fi
+  _nix_x profile list --json
+}
+
+# `die` inside the process substitutions below only kills the subshell, so a
+# jq-less box would print the error and carry on with an empty list (exit 0).
+# Every v2 verb checks up front, in the main shell, before any read.
+_require_jq() {
+  command -v jq >/dev/null 2>&1 && return 0
+  die "the v2 (nix profile) backend requires 'jq' — install it yourself: nix profile install nixpkgs#jq"
+}
+
+# Highest version-looking segment of a store path's basename, with the
+# 32-char store hash stripped first so hex hashes are never mistaken for
+# version segments. tk-8.6.16-man -> 8.6.16; python3.13-vllm-0.32.0 ->
+# 0.32.0 (python3.13 is a prefix segment, not a version).
+_basename_version() {
+  local base="${1##*/}"
+  base="${base#*-}"
+  local v
+  v="$(printf '%s\n' "$base" | tr '-' '\n' | grep -E '^[0-9]' | sort -V | tail -n 1)"
+  printf '%s' "$v"
+}
+
+# Lock/URL revision from a flake input URL. Indirect `nixpkgs` locks resolve
+# to a channels.nixos.org tarball whose rev is a hex run buried in a version
+# string, not a URL path segment:
+#   .../nixpkgs-25.11pre.<rev>/nixexprs.tar.zst?narHash=...
+# Match nixpkgs-<ver>/(nixexprs|source).tar.<ext>; rev = longest hex run in
+# <ver>. Direct forms (github:NixOS/nixpkgs/<rev>[#rev]) take the last path
+# segment.
+_v2_rev() {
+  local url="$1" hashless ver m
+  hashless="${url%%\?*}"
+  if [[ "$hashless" == */nixexprs.tar.* || "$hashless" == */source.tar.* ]]; then
+    # R4: for tarball refs the rev is the last dotted part of the path
+    # segment before the basename (…/nixpkgs-<ver>.<rev>/nixexprs.tar.zst);
+    # the basename is never the rev. Fall back to the longest hex run when
+    # that part is not rev-shaped (bare channel URLs like …/nixpkgs-unstable/).
+    ver="${hashless%/*}"
+    ver="${ver##*/}"
+    ver="${ver##*nixpkgs-}"
+    m="${ver##*.}"
+    if [[ ! "$m" =~ ^[0-9a-f]{7,}$ ]]; then
+      m="$(printf '%s\n' "$ver" | grep -oE '[0-9a-f]{7,}' | awk 'length > m { m = length; x = $0 } END { print x }')"
+    fi
+  else
+    # github: refs: the last path segment is the rev.
+    m="${hashless##*/}"
+    m="${m%%\#*}"
+  fi
+  printf '%s' "${m:0:12}"
+}
+
+# Turn nix's stderr upgrade lines into the summary block:
+# nix 2.36's only upgrade-line format (format string in the binary):
+#   upgrading 'legacyPackages.x86_64-linux.hello' from flake 'A' to 'B'
+#     -> hello: <revA> -> <revB>
+# Every release from 2.15 through 2.36 emits `from flake`, so the keyword
+# group stays optional only as defence against a future omission.
+_v2_upgrade_summary() {
+  grep -oE "upgrading '[^']*' from (flake )?'[^']*' to '[^']*'" "$1" 2>/dev/null |
+  sed -E "s/^upgrading '([^']*)' from (flake )?'([^']*)' to '([^']*)'$/\1 \3 \4/" |
+  while IFS=' ' read -r input from to; do
+    printf '%s: %s -> %s\n' "${input##*.}" "$(_v2_rev "$from")" "$(_v2_rev "$to")"
+  done || true
+  # `|| true` (issue #16): a no-match grep makes the pipeline exit 1 under
+  # set -euo pipefail, and callers take this through a command substitution —
+  # the empty-summary assignment then aborts the whole verb before the rc
+  # check. v1's _preview_updates carries the same lesson in a comment.
+}
+
+# Element keys matching a package name: exact key first, else attrPath
+# suffix `.<name>` (all matches; callers decide 0/1/many).
+_v2_match_keys() {
+  local json
+  json="$(_profile_list_json)" || return 1
+  printf '%s' "$json" | jq -r --arg p "$1" '
+    (.elements // {}) as $e
+    | if ($e | has($p)) then [$p]
+      else [$e | to_entries[]
+            | select(
+                ((.value.name // "") == $p)
+                or ((.value.attrPath // "") == $p)
+                or ((.value.attrPath // "") | endswith("." + $p)))
+            | .key]
+      end
+    | .[]'
+}
+
+# Installed elements sourced from local paths rather than a flake; `nix
+# profile upgrade` can never see them.
+_v2_path_element_count() {
+  # The discriminator (verified live): a flake-sourced element carries
+  # originalUrl/attrPath/url; an element without originalUrl is exactly what
+  # nix's own dry run calls "not added from a flake, so it can't be checked
+  # for upgrades" — path installs AND elements a converted nix-env profile
+  # left without flake metadata. So: count elements with NO originalUrl.
+  _profile_list_json | jq -r '[(.elements // {})[] | select((.originalUrl // "") == "")] | length'
+}
+
+_v2_path_element_note() {
+  if [[ "$1" -eq 1 ]]; then
+    info "1 package has no flake source (nix-env import or a local path), so it cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
+  else
+    info "$1 packages have no flake source (nix-env import or a local path), so they cannot be checked for upgrades (reinstall: nixpm remove <name>, then nixpm install <name>)."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# v2 backend: verbs
+# ---------------------------------------------------------------------------
+
+_update_index_v2() {
+  _require_valid_nixpkgs_ref
+  # v2 refresh = re-resolve the indirect ref and pin it in the user
+  # registry (verified: `nix registry pin nixpkgs` writes a tarball lock
+  # entry). No nix-channel on this path: the pin IS the snapshot.
+  local pin_err rc
+  pin_err="$(mktemp)" || die "Failed to create a temporary file."
+  if _nix_x registry pin "$NIXPM_NIXPKGS" 2>"$pin_err"; then
+    rm -f "$pin_err"
+    _mark_channel_updated
+    return 0
+  else
+    # `rc=$?` outside the if reads 0 (an if with no branch taken succeeds).
+    rc=$?
+  fi
+  # A bare `nixpkgs` pin from an earlier run locks the indirect input,
+  # and a locked tarball entry refuses to branch later. The stderr
+  # marker string is verified against nix 2.31; clear the entry and
+  # retry the pin ONCE.
+  if grep -qF "don't know how to set branch/tag name of input" "$pin_err"; then
+    warn "pinning '${NIXPM_NIXPKGS}' hit a stale locked entry — removing 'nixpkgs' and retrying the pin once."
+    _nix_x registry remove nixpkgs 2>/dev/null || true
+    if _nix_x registry pin "$NIXPM_NIXPKGS" 2>/dev/null; then
+      rm -f "$pin_err"
+      _mark_channel_updated
+      return 0
+    fi
+    rm -f "$pin_err"
+    err "Could not pin '${NIXPM_NIXPKGS}' even after removing the stale entry. Check 'nix registry list' for leftovers, or set NIXPM_NIXPKGS to an unlocked ref, then re-run 'nixpm update'."
+    return 1
+  fi
+  # Any other pin failure (offline is the common one): leave the previous
+  # pin in place so cmd_upgrade's "continuing with the existing snapshot"
+  # path keeps reading sensibly — the snapshot is a pin on v2.
+  err "nix registry pin '${NIXPM_NIXPKGS}' failed; the existing pin (if any) was left in place."
+  if [[ -s "$pin_err" ]]; then
+    head -n 2 "$pin_err" | sed 's/^/  /' >&2
+  fi
+  rm -f "$pin_err"
+  return "$rc"
+}
+
+# Like _upgrade_run but v2: nix writes "upgrading ..." lines to stderr.
+# Only genuine upgrade lines reach the summary file — the `warning: path
+# ... not added from a flake` noise is never echoed (the count is read
+# from profile list --json instead) and never counted as an upgrade.
+_upgrade_run_v2() {
+  local sumfile="$1"
+  shift
+  local errfile rc=0 uv
+  errfile="$(mktemp)" || die "Failed to create a temporary file."
+  # `|| rc=$?`: a bare call aborts under set -e at the assignment and skips
+  # the summary and the cleanup (review H2).
+  "$@" 2>"$errfile" >/dev/null || rc=$?
+  grep -E "^upgrading " "$errfile" >> "$sumfile" || true
+  if [[ "$rc" -ne 0 ]]; then
+    # nix puts its human reason at the END of stderr: fetch chatter first,
+    # then the final `error:` block. Anchor on the last error: line and cut
+    # from the block's HEAD — the reason IS that line, so a tail slice would
+    # delete it. The omitted tail is nix's boilerplate.
+    awk '
+      { line[NR] = $0 }
+      /^[[:space:]]*error:/ { anchor = NR }
+      END {
+        if (!anchor) exit 0
+        n = 0
+        for (i = anchor; i <= NR; i++) {
+          if (line[i] ~ /^[[:space:]]*$/) continue
+          n++
+          if (n <= 12) printf "  %s\n", line[i]
+        }
+        if (n > 12) printf "  ... %d later lines omitted ...\n", n - 12
+      }' "$errfile" >&2
+    if grep -qF 'has an unfree license' "$errfile"; then
+      # Already on: the remaining trip is config.nix (allowUnfree=false, or a
+      # predicate that excludes this package), so naming the knob would mislead.
+      uv="${NIXPM_ALLOW_UNFREE,,}"
+      if [[ ! "$uv" =~ ^(1|true|yes)$ ]]; then
+        printf '%s\n' 'To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.' >&2
+      fi
+    fi
+  fi
+  rm -f "$errfile"
+  return "$rc"
+}
+
+_preview_updates_v2() {
+  _nix_unfree_check
+  _full_eval_gate "the upgrade preview (re-fetches every flake-sourced entry)" upgrade \
+      || { info "Skipped the update preview on low memory. Run 'nixpm upgrade' manually when ready."; return 0; }
+  _require_jq
+  local sumfile rc=0 summary npath
+  npath="$(_v2_path_element_count)"
+  sumfile="$(mktemp)" || die "Failed to create a temporary file."
+  # --dry-run is load-bearing (R4): without it the "preview" applies the
+  # upgrades and then tells the user to run nixpm upgrade.
+  _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade --all --dry-run || rc=$?
+  summary="$(_v2_upgrade_summary "$sumfile")"
+  rm -f "$sumfile"
+  if [[ "$rc" -ne 0 ]]; then
+    warn "nix profile dry run failed (exit $rc) — could not determine upgradeable packages."
+  elif [[ -n "$summary" ]]; then
+    ok "Updates available:"
+    printf '%s\n' "$summary" | sort -u | sed 's/^/  /'
+    info "Run 'nixpm upgrade' to apply."
+  elif [[ "$npath" -eq 0 ]]; then
+    # rc 0 with an empty summary is only an honest "up to date" when every
+    # element was flake-sourced, i.e. the dry run actually checked all of
+    # them (issue #16). With path elements the labelled block below stays
+    # the only signal (spec R4 suppression stands for that case).
+    ok "All installed packages are already up to date."
+  fi
+  # R4: path elements apply to both surfaces; the labelled block is the
+  # only signal that some installed elements were skipped.
+  if [[ "$npath" -gt 0 ]]; then
+    _v2_path_element_note "$npath"
+  fi
+  return "$rc"
+}
+
+_install_v2() {
+  _nix_unfree_check
+  _require_jq
+  local pkg json
+  for pkg in "$@"; do
+    json="$(_profile_list_json)" || return 1
+    if printf '%s' "$json" | jq -e --arg p "$pkg" '
+        any((.elements // {}) | to_entries[];
+            (.key == $p or ((.value.attrPath // "") | endswith("." + $p)))
+            and ((.value.originalUrl // "") == ""))' \
+        >/dev/null 2>&1; then
+      info "'${pkg}' has no flake source; the flake version will collide with it — remove the old element first: nixpm remove ${pkg} && nixpm install ${pkg}"
+    fi
+    out "Installing ${pkg}..."
+    if ! _nix_x_unfree profile install "${NIXPM_NIXPKGS}#${pkg}"; then
+      die "Install failed for '${pkg}'. If it is not in the default package set, try a fully qualified attribute path (e.g. python3Packages.requests)."
+    fi
+  done
+}
+
+_remove_v2() {
+  _require_jq
+  local pkg keys nmatch key
+  for pkg in "$@"; do
+    keys="$(_v2_match_keys "$pkg")"
+    nmatch="$(printf '%s\n' "$keys" | grep -c . || true)"
+    if [[ "$nmatch" -eq 0 ]]; then
+      die "No installed element matches '${pkg}'. Installed element keys: $(printf '%s\n' "$(_profile_list_json)" | jq -r '(.elements // {}) | keys_unsorted | join(" ")')"
+    elif [[ "$nmatch" -gt 1 ]]; then
+      err "'${pkg}' matches several installed elements:"
+      printf '%s\n' "$keys" | while IFS= read -r key; do info "$key"; done
+      die "Remove by the exact element key (nixpm list shows element names)."
+    fi
+    key="$keys"
+    out "Removing ${pkg}..."
+    if ! _nix_x profile remove "$key"; then
+      die "Remove failed for '${pkg}'."
+    fi
+    if [[ "$key" == /* ]]; then
+      # Deleting a path element can leave the environment's GC roots
+      # uncollected; nix's own error says to garbage-collect.
+      info "Run 'nix-store --gc' to reclaim disk space."
+    fi
+  done
+}
+
+# Display name for a v2 profile element, shared by the list and apps row
+# programs. attrPath wins (output-type prefix stripped, qualified parents
+# kept), then name, then the element key; a numeric key is a profile index,
+# never a pname, so it renders as "?". The call shape is fixed: the entry is
+# the jq input and the key is passed explicitly, which keeps `$` out of the
+# row programs so the one SC2016 disable below is provably enough.
+# shellcheck disable=SC2016  # jq program: $k is a jq variable, not shell
+_JQ_DISP='def disp($k):
+  (if (.value.attrPath // "") != ""
+   then (.value.attrPath
+         | if test("#") then sub("^[^#]*#"; "") else . end
+         | sub("^(legacyPackages|packages|devShells)\\.[^.]+\\."; ""))
+   else "" end) as $a
+  | (if $a != "" then $a
+     elif ((.value.name // "") != "") then .value.name
+     elif ($k | test("^[0-9]+$")) then ""
+     else $k end)
+  | if . == "" then "?" else . end;'
+
+_list_v2() {
+  _require_jq
+  local json rows key disp base total idx_width name_width
+  json="$(_profile_list_json)" || return $?
+  total="$(printf '%s\n' "$json" | jq -r '(.elements // {}) | length')" || return 1
+  # One read, one payload: the count and the rows agree by construction.
+  # Records are [element key, display name, store path]; sort by display
+  # name with the element key only as the tiebreak.
+  rows="$(printf '%s\n' "$json" | jq -r "$_JQ_DISP"'
+    (.elements // {}) | to_entries[]
+    | [.key, disp(.key), ((.value.storePaths // [])[0] // "")] | @tsv' \
+    | LC_ALL=C sort -f -t$'\t' -k2,2 -k1,1)" || return 1
+  out "Installed Nix packages (${total}):"
+
+  # Widths come from padded rows only: a row without a store path prints its
+  # name bare and must not widen the columns of the rows that have one.
+  idx_width=4
+  name_width=0
+  while IFS=$'\t' read -r key disp base; do
+    [[ -n "$base" ]] || continue
+    if (( ${#disp} > name_width )); then name_width=${#disp}; fi
+    if [[ "$key" =~ ^[0-9]+$ ]] && (( ${#key} > idx_width )); then idx_width=${#key}; fi
+  done <<< "$rows"
+
+  while IFS=$'\t' read -r key disp base; do
+    if [[ -z "$key$disp$base" ]]; then continue; fi
+    if [[ -z "$base" ]]; then
+      printf '  %s\n' "$disp"
+      continue
+    fi
+    if [[ "$key" =~ ^[0-9]+$ ]]; then
+      # Numeric keys are profile indices: leading column, two spaces after
+      # the padded index field, then the shared display-name column.
+      printf '  %-*s  %-*s %s\n' "$idx_width" "$key" "$((name_width + 2))" "$disp" "$(_basename_version "$base")"
+    else
+      printf '  %-*s %s\n' "$((name_width + 2))" "$disp" "$(_basename_version "$base")"
+    fi
+  done <<< "$rows"
+}
+
+_lsderivs_v2() {
+  _require_jq
+  _profile_list_json | jq -r '(.elements // {}) | to_entries[] | .key as $k | ((.value.storePaths // [])[]) | "\($k) \(.)"'
+}
+
+_apps_v2() {
+  _require_jq
+  # storePaths is all a converted profile records — there is no environment
+  # link to scan. Every store path of an element is still searched; rows are
+  # collected first, deduped by desktop id (first owner in payload order),
+  # then sorted by app name and id.
+  local json rows key disp path rec rest pfx d base id name
+  local -a recs=() sorted=()
+  local -A seen=() ncount=()
+  local name_width=0
+  json="$(_profile_list_json)" || return $?
+  rows="$(printf '%s\n' "$json" | jq -r "$_JQ_DISP"'
+      (.elements // {}) | to_entries[]
+      | [.key, disp(.key), ((.value.storePaths // []) | join(";"))] | @tsv')" || return 1
+  out "Apps:"
+
+  while IFS=$'\t' read -r key disp path; do
+    [[ -n "$key$disp$path" ]] || continue
+    local -a spaths=()
+    IFS=';' read -ra spaths <<< "$path"
+    for pfx in "${spaths[@]}"; do
+      [[ -n "$pfx" && -d "$pfx/share/applications" ]] || continue
+      for d in "$pfx"/share/applications/*.desktop; do
+        [[ -e "$d" ]] || continue
+        base="${d##*/}"; id="${base%.desktop}"
+        # Same desktop id twice: the first owner in payload order wins.
+        [[ -n "${seen[$id]+x}" ]] && continue
+        seen[$id]=1
+        name="${id##*.}"
+        # An id ending in a dot has no last segment; an empty subscript in
+        # ncount[] is fatal to a non-interactive shell, so show the id.
+        [[ -n "$name" ]] || name="$id"
+        recs+=("${name}"$'\t'"${id}"$'\t'"${disp}")
+      done
+    done
+  done <<< "$rows"
+
+  if [[ ${#recs[@]} -eq 0 ]]; then
+    warn "No installed Nix packages ship .desktop files."
+    info "nix profile records install metadata only: storePaths from 'nix profile list --json' replace the environment-link scan."
+    return 0
+  fi
+
+  for rec in "${recs[@]}"; do
+    name="${rec%%$'\t'*}"
+    if (( ${#name} > name_width )); then name_width=${#name}; fi
+    ncount[$name]=$(( ${ncount[$name]:-0} + 1 ))
+  done
+  mapfile -t sorted < <(printf '%s\n' "${recs[@]}" | LC_ALL=C sort -f -t$'\t' -k1,1 -k2,2)
+
+  for rec in "${sorted[@]}"; do
+    [[ -n "$rec" ]] || continue
+    name="${rec%%$'\t'*}"; rest="${rec#*$'\t'}"
+    id="${rest%%$'\t'*}"; disp="${rest#*$'\t'}"
+    if (( ${ncount[$name]} > 1 )); then
+      # Two ids share this short name: say which package owns each one.
+      printf '  %-*s %s (%s)\n' "$((name_width + 2))" "$name" "$id" "$disp"
+    else
+      printf '  %-*s %s\n' "$((name_width + 2))" "$name" "$id"
+    fi
+  done
+}
+
+_upgrade_v2() {
+  _nix_unfree_check
+  _require_valid_nixpkgs_ref
+  _require_jq
+  if [[ $# -eq 0 ]]; then
+    # v2 wording: v1's "(nix-env -u compares against the whole package
+    # set)" would be a false description of the flake scan.
+    _full_eval_gate "the full upgrade scan (re-fetches every flake-sourced entry)" upgrade \
+        || exit 3
+  fi
+  _update_index_v2 || warn "Continuing with the existing snapshot; run 'nixpm update' when connectivity returns."
+
+  local summary="" piece sumfile npath keys nmatch key pkg rc
+  sumfile="$(mktemp)" || die "Failed to create a temporary file."
+  npath="$(_v2_path_element_count)"
+
+  if [[ $# -eq 0 ]]; then
+    out "Upgrading all installed packages..."
+    _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade --all || {
+      rc=$?
+      warn "nix profile upgrade failed (exit $rc) — no upgrades were confirmed."
+      rm -f "$sumfile"
+      [[ "$npath" -gt 0 ]] && _v2_path_element_note "$npath"
+      return "$rc"
+    }
+    summary="$(<"$sumfile")"
+  else
+    for pkg in "$@"; do
+      if [[ "$pkg" =~ ^[0-9]+$ ]]; then
+        die "nix profile upgrade has no numeric indices — name the package (nixpm list shows element names)."
+      fi
+      keys="$(_v2_match_keys "$pkg")"
+      nmatch="$(printf '%s\n' "$keys" | grep -c . || true)"
+      if [[ "$nmatch" -eq 0 ]]; then
+        die "No installed element matches '${pkg}' — nothing to upgrade."
+      elif [[ "$nmatch" -gt 1 ]]; then
+        err "'${pkg}' matches several installed elements:"
+        printf '%s\n' "$keys" | while IFS= read -r key; do info "$key"; done
+        die "Upgrade by the exact element key."
+      fi
+      key="$keys"
+      out "Upgrading ${pkg}..."
+      _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade "$key" || {
+        rc=$?
+        warn "nix profile upgrade failed (exit $rc) for '${pkg}'."
+        rm -f "$sumfile"
+        return "$rc"
+      }
+      piece="$(<"$sumfile")"
+      if [[ -n "$piece" ]]; then
+        [[ -n "$summary" ]] && summary+=$'\n'
+        summary+="$piece"
+      fi
+    done
+  fi
+  if [[ -n "$summary" ]]; then
+    ok "Upgrades applied:"
+    _v2_upgrade_summary "$sumfile" | sort -u | sed 's/^/  /'
+  elif [[ $# -eq 0 && "$npath" -eq 0 ]]; then
+    # v1 parity (issue #16): a full run that found nothing to do must say so.
+    # Gated on npath == 0 because nix only checked flake-sourced elements;
+    # with path elements the labelled block below is the whole story.
+    ok "Everything is up to date."
+  fi
+  rm -f "$sumfile"
+  if [[ "$npath" -gt 0 && $# -eq 0 ]]; then
+    _v2_path_element_note "$npath"
+  fi
+  _post_install_reload
 }
 
 # ---------------------------------------------------------------------------
@@ -607,6 +1186,12 @@ _live_search_fallback() {
 
 cmd_install() {
   [[ $# -eq 0 ]] && die "Usage: nixpm install <pkg> [pkg...]"
+  if [[ "$(_backend)" == "v2" ]]; then
+    _require_valid_nixpkgs_ref
+    _install_v2 "$@"
+    _post_install_reload
+    return
+  fi
   for pkg in "$@"; do
     out "Installing ${C_B}${pkg}${C_RST} from ${NIXPM_NIXPKGS}..."
     nix-env -iA "${NIXPM_NIXPKGS}.${pkg}"
@@ -617,6 +1202,11 @@ cmd_install() {
 
 cmd_remove() {
   [[ $# -eq 0 ]] && die "Usage: nixpm remove <pkg> [pkg...]"
+  if [[ "$(_backend)" == "v2" ]]; then
+    _remove_v2 "$@"
+    _post_install_reload
+    return
+  fi
   for pkg in "$@"; do
     out "Removing ${C_B}${pkg}${C_RST}..."
     nix-env -e "$pkg"
@@ -626,12 +1216,20 @@ cmd_remove() {
 }
 
 cmd_list() {
+  if [[ "$(_backend)" == "v2" ]]; then
+    _list_v2
+    return
+  fi
   out "Installed Nix packages:"
   nix-env -q
 }
 
 cmd_list_derivations() {
   out "Installed packages with store paths:"
+  if [[ "$(_backend)" == "v2" ]]; then
+    _lsderivs_v2
+    return
+  fi
   nix-env -q --out-path
 }
 
@@ -661,6 +1259,12 @@ _update_index() {
 }
 
 cmd_update() {
+  if [[ "$(_backend)" == "v2" ]]; then
+    if _update_index_v2; then
+      _offer_update_preview
+    fi
+    return
+  fi
   if _update_index; then
     _offer_update_preview
   fi
@@ -674,7 +1278,8 @@ _offer_update_preview() {
   local resp
   read -rp "Show which installed packages can be upgraded? [y/N] " resp || resp=""
   case "$resp" in
-    y|Y|yes|Yes|YES) _preview_updates ;;
+    y|Y|yes|Yes|YES)
+      if [[ "$(_backend)" == "v2" ]]; then _preview_updates_v2; else _preview_updates; fi ;;
   esac
 }
 
@@ -742,6 +1347,10 @@ _upgrade_run() {
 }
 
 cmd_upgrade() {
+  if [[ "$(_backend)" == "v2" ]]; then
+    _upgrade_v2 "$@"
+    return
+  fi
   # The full `nix-env -u` scan instantiates the entire package set to compare
   # versions — the same freeze mechanism as a cold search, so it passes the
   # same RAM gate (R11). A targeted `nixpm upgrade <pkg>` stays ungated.
@@ -795,6 +1404,15 @@ cmd_info() {
   local pkg
   pkg="${1:-}"
   [[ -z "$pkg" ]] && die "Usage: nixpm info <pkg>"
+  # Resolving one package goes through the same whole-package-set evaluation
+  # the search and upgrade gates cover (issue #7): `nix eval '<nixpkgs>#pkg.meta'`
+  # evaluates the top-level set before picking the attr, the channel-import
+  # fallback evaluates it again, and the last-resort `nix-env -qaA` resolves
+  # against the whole set too. Gate the command up front so a small machine
+  # never reaches any of them.
+  _full_eval_gate "package info (nix evaluates the whole package set to resolve one package)" \
+      || exit 3
+  if [[ "$(_backend)" == "v2" ]]; then _require_valid_nixpkgs_ref; fi
   out "Metadata for ${C_B}${pkg}${C_RST}:"
 
   local meta="" errfile
@@ -805,9 +1423,14 @@ cmd_info() {
   #   2) channel import    — traditional channel systems
   # The first one that evaluates wins.
   if ! meta=$(_nix_x eval --json "${NIXPM_NIXPKGS}#${pkg}.meta" 2>"$errfile"); then
+    # On v2 the flake registry is the only source of truth: the channel
+    # import fallback below would answer from a stale system channel —
+    # worse than reporting a miss.
+    if [[ "$(_backend)" == "v2" ]]; then meta=""; else
     if ! meta=$(_nix_x eval --json --impure \
                    --expr "(import <${NIXPM_NIXPKGS}> {}).${pkg}.meta" 2>>"$errfile"); then
       meta=""
+    fi
     fi
   fi
 
@@ -829,6 +1452,13 @@ cmd_info() {
     return 0
   fi
 
+  if [[ "$(_backend)" == "v2" ]]; then
+    # No `nix-env -qaA` last resort on v2: that reads the channel profile
+    # the flake eval above just missed, and would resurrect stale channel
+    # metadata (or fail outright once the channel profile is gone).
+    rm -f "$errfile"
+    die "Package '${pkg}' not found in '${NIXPM_NIXPKGS}'."
+  fi
   # Last resort: verify existence without any version-specific flags, so a
   # package is never reported "not found" while it is actually available.
   local avail
@@ -845,6 +1475,10 @@ cmd_info() {
 }
 
 cmd_apps() {
+  if [[ "$(_backend)" == "v2" ]]; then
+    _apps_v2
+    return
+  fi
   out "Installed packages with .desktop files:"
   local found=0
 
@@ -1055,12 +1689,14 @@ ${C_B}Commands:${C_RST}
 ${C_B}Configuration:${C_RST} ~/.config/nixpm/config (bash-sourced)
   NIXPM_NIXPKGS="nixpkgs"       # Nix attribute path (or channel name)
   NIXPM_RESTART_MENU="auto"     # true | false | auto
+  NIXPM_ALLOW_UNFREE="false"    # v2: allow unfree packages (true|1|yes;
+                                # false|no|0|off = off)
   NIXPM_SEARCH_CACHE_DIR=...    # Dir for the local search index (default: ~/.cache/nixpm)
   NIXPM_SEARCH_TTL=86400        # Seconds before an index is rebuilt on search
   NIXPM_SEARCH_WORKERS=4        # Eval workers on cold index build (upstream nix
                                 # ignores this; Determinate Nix honours it)
   NIXPM_MIN_INDEX_MEM_MB=6144   # Refuse full-package-set operations below this
-                                # much RAM, in MB (0 = disable the guard)
+                                # much RAM, in MiB (0 = disable the guard)
 
 ${C_B}Notes:${C_RST}
   * "auto" (default) restarts the session only when a supported DE/WM
@@ -1072,10 +1708,10 @@ ${C_B}Notes:${C_RST}
     until the index goes stale. "nixpm update" refreshes packages but does
     not rebuild the search index.
   * Search queries are literal strings, not regular expressions.
-  * On machines with less than ~6GB RAM, the first "search" and a full
-    "upgrade" refuse to run (they evaluate the entire package set and can
-    freeze small machines). Install or upgrade single packages by name —
-    that never evaluates the full set.
+  * On machines with less than ~6GB RAM, the first "search", a full
+    "upgrade", and "info" refuse to run (they evaluate the entire
+    package set and can freeze small machines). Install or upgrade
+    single packages by name — that never evaluates the full set.
   * Exit codes: 0 = success, 1 = failure / no match,
     3 = cannot run (e.g. the low-RAM guard refused a full evaluation).
 
@@ -1152,6 +1788,10 @@ main() {
         err "See https://nixos.org/download/"
         exit 1
       fi
+      # Backend detection (issue #13): one probe after the nix guard and
+      # before any command runs, so every verb reads the same cached
+      # answer and help/version never touch nix at all.
+      NIXPM_BACKEND="$(_detect_backend)"
       ;;
   esac
 
