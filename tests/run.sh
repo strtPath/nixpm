@@ -69,6 +69,12 @@ if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM
   echo "error: don't know how to set branch/tag name of input 'nixpkgs' in mode 'tarball'" >&2
   exit 1
 fi
+if [[ "\$*" == *"eval --raw"* && -n "\${NIXPM_TEST_VERSIONS:-}" ]]; then
+  tok="\${*: -1}"; attr="\${tok#*#}"; attr="\${attr%.version}"; key="\${attr##*.}"
+  col=2; [[ "\$tok" == *new* ]] && col=3
+  awk -v k="\$key" -v c="\$col" '\$1==k {print \$c; f=1} END{exit !f}' "\$NIXPM_TEST_VERSIONS"
+  exit 0
+fi
 if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm -f "\$NIXPM_TEST_PIN_FAIL"; fi
 if [[ "\$*" == *"registry remove"* ]]; then
   [[ -n "\${NIXPM_TEST_REMOVE_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
@@ -235,6 +241,18 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   printf '%s' "$out" | grep -q 'ghi: 9f3c995fd7be -> ab12cd34ef56' && ck ok ok "tarball refs render the pre-basename rev" || ck "$out" "tarball-rev" "tarball rev render"
   printf '%s' "$out" | grep -q 'nixexprs.tar.zst' && ck "$out" "no-urls" "no raw URLs in summary" || ck ok ok "no raw URLs in summary"
   printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "no-blanket" "no blanket up-to-date line on v2" || ck ok ok "no blanket up-to-date line on v2"
+  # versions: equal rows disappear; a snapshot-only refresh gets one line
+  printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" "upgrading 'legacyPackages.x86_64-linux.ghi' from flake 'https://example/old' to 'https://example/new'" > "$TMP/up.mix"
+  printf 'hello 1.3.2 1.3.2\nghi 2.0.0 2.0.0\n' > "$TMP/vers.same"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.mix" NIXPM_TEST_VERSIONS="$TMP/vers.same" pv "$TMP/up.clean")"; rc=$?
+  ck "$rc" 0 "all-same-version preview rc=0"
+  printf '%s' "$out" | grep -q '2 installed package(s) will be rebuilt with no version change' && ck ok ok "snapshot-only refresh collapses to one line" || ck "$out" "snapshot-line" "snapshot-only line"
+  printf '%s' "$out" | grep -qE 'hello:|ghi:' && ck "$out" "no-rows" "same-version rows suppressed" || ck ok ok "same-version rows suppressed"
+  printf 'hello 1.3.2 1.4.0\nghi 2.0.0 2.0.0\n' > "$TMP/vers.mix"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.mix" NIXPM_TEST_VERSIONS="$TMP/vers.mix" pv "$TMP/up.clean")"
+  printf '%s' "$out" | grep -q 'hello: 1.3.2 -> 1.4.0' && ck ok ok "changed version renders" || ck "$out" "changed" "changed version row"
+  printf '%s' "$out" | grep -q 'ghi:' && ck "$out" "ghi-leak" "unchanged row suppressed" || ck ok ok "unchanged row suppressed"
+  printf '%s' "$out" | grep -q '1 more package(s) rebuilt with no version change' && ck ok ok "count line says how many were suppressed" || ck "$out" "count-line" "suppressed count line"
   : > "$TMP/log"
   out="$(NIXPM_TEST_UPGRADE_FAIL=7 pv "$TMP/up.clean")"; rc=$?
   ck "$rc" 7 "failed dry run returns nix's rc unchanged (H2: no silent set -e abort)"
@@ -249,6 +267,17 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   ( set -o pipefail; _v2_upgrade_summary "$TMP/up.empty" > "$TMP/rend.out" ); rc=$?
   ck "$rc" 0 "empty summary: renderer returns 0 under pipefail (returns 1 if the guard is removed)"
   [[ ! -s "$TMP/rend.out" ]] && ck ok ok "empty summary renders nothing" || ck "$(cat "$TMP/rend.out")" "quiet" "empty summary quiet"
+  # versions replace revs when both refs resolve one; one missing => revs
+  printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" > "$TMP/up.ver"
+  printf 'hello 1.2.3 1.2.4\n' > "$TMP/vers"
+  out="$(NIXPM_TEST_VERSIONS="$TMP/vers" PATH="$TMP/shim:$NONIXPATH" _v2_upgrade_summary "$TMP/up.ver")"
+  ck "$out" "hello: 1.2.3 -> 1.2.4" "version transition replaces revs when both versions resolve"
+  printf 'hello 1.2.3 \n' > "$TMP/vers"
+  out="$(NIXPM_TEST_VERSIONS="$TMP/vers" PATH="$TMP/shim:$NONIXPATH" _v2_upgrade_summary "$TMP/up.ver")"
+  ck "$out" "hello: old -> new" "one unresolved side falls back to the rev/ref transition, not a half version"
+  printf 'hello 1.2.3 1.2.3\n' > "$TMP/vers"
+  out="$(NIXPM_TEST_VERSIONS="$TMP/vers" PATH="$TMP/shim:$NONIXPATH" _v2_upgrade_summary "$TMP/up.ver")"
+  ck "$out" "" "same-version rows are dropped (a snapshot bump must not print 1.3.2 -> 1.3.2)"
   out="$( ( set -e; set -o pipefail; pv "$TMP/up.clean" ) 2>&1 )"; rc=$?
   ck "$rc" 0 "preview empty-success rc=0 under set -e + pipefail (base aborts at this assignment)"
   printf '%s' "$out" | grep -qi 'up to date' && ck ok ok "flake-only profile + no upgrades: up-to-date line" || ck "$out" "up-to-date" "empty preview message"
