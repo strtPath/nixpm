@@ -70,7 +70,16 @@ if [[ "\$*" == *"registry pin"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" && -f "\$NIXPM
   exit 1
 fi
 if [[ "\$*" == *"eval --raw"* && -n "\${NIXPM_TEST_VERSIONS:-}" ]]; then
-  tok="\${*: -1}"; attr="\${tok#*#}"; attr="\${attr%.version}"; key="\${attr##*.}"
+  tok="\${*: -1}"
+  if [[ "\$tok" != *#*.*.version ]]; then
+    echo "shim: unexpected eval token '\$tok'" >&2
+    exit 64
+  fi
+  if [[ -n "\${NIXPM_TEST_VERSION_FAIL:-}" ]]; then
+    echo "error: attribute 'version' missing" >&2
+    exit 1
+  fi
+  attr="\${tok#*#}"; attr="\${attr%.version}"; key="\${attr##*.}"
   col=2; [[ "\$tok" == *new* ]] && col=3
   awk -v k="\$key" -v c="\$col" '\$1==k {print \$c; f=1} END{exit !f}' "\$NIXPM_TEST_VERSIONS"
   exit 0
@@ -278,6 +287,29 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   printf 'hello 1.2.3 1.2.3\n' > "$TMP/vers"
   out="$(NIXPM_TEST_VERSIONS="$TMP/vers" PATH="$TMP/shim:$NONIXPATH" _v2_upgrade_summary "$TMP/up.ver")"
   ck "$out" "" "same-version rows are dropped (a snapshot bump must not print 1.3.2 -> 1.3.2)"
+  # issue #29 review r1 (F1/F4): the count is suppression, not display
+  # arithmetic. Two identical upgrade lines are two rows before sort -u, so
+  # they must not be reported as a same-version rebuild.
+  printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" > "$TMP/up.dup"
+  printf 'hello 1.0.0 2.0.0\n' > "$TMP/vers.dup"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.dup" NIXPM_TEST_VERSIONS="$TMP/vers.dup" pv "$TMP/up.clean")"
+  printf '%s' "$out" | grep -q 'hello: 1.0.0 -> 2.0.0' && ck ok ok "duplicate upgrade lines render a version row" || ck "$out" "dup-row" "duplicate row"
+  ck "$(printf '%s' "$out" | grep -c 'hello: 1.0.0 -> 2.0.0')" 1 "duplicate upgrade lines render once (fails if sort -u is dropped)"
+  printf '%s' "$out" | grep -q 'more package(s) rebuilt' && ck "$out" "dup-count" "duplicate lines are not same-version rebuilds" || ck ok ok "duplicate lines add no rebuild count"
+  # F4: nothing suppressed means no count line at all.
+  printf 'hello 1.0.0 2.0.0\n' > "$TMP/vers.one"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.ver" NIXPM_TEST_VERSIONS="$TMP/vers.one" pv "$TMP/up.clean")"
+  printf '%s' "$out" | grep -q 'more package(s) rebuilt' && ck "$out" "one-count" "no count line when nothing was suppressed" || ck ok ok "no count line when nothing was suppressed"
+  # F1(c): a line that starts with `upgrading ` but has no full record must
+  # warn, not become the reassuring snapshot-refresh line.
+  printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old'" > "$TMP/up.bad"
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.bad" pv "$TMP/up.clean")"
+  printf '%s' "$out" | grep -q 'could not be summarised' && ck ok ok "unparseable upgrade line is reported" || ck "$out" "bad-line" "unparseable line warning"
+  printf '%s' "$out" | grep -q 'snapshot refreshed' && ck "$out" "bad-snapshot" "unparseable line is not sold as a snapshot refresh" || ck ok ok "unparseable line does not claim no version change"
+  printf '%s' "$out" | grep -qi 'up to date' && ck "$out" "bad-uptodate" "unparseable line is not sold as up to date" || ck ok ok "unparseable line is not sold as up to date"
+  # F3: a failing eval (rc 1, empty stdout) still falls back to the rev row.
+  out="$(NIXPM_TEST_UPGRADE_OUT="$TMP/up.ver" NIXPM_TEST_VERSIONS="$TMP/vers.dup" NIXPM_TEST_VERSION_FAIL=1 pv "$TMP/up.clean")"
+  printf '%s' "$out" | grep -q 'hello: old -> new' && ck ok ok "a failing version eval falls back to the rev row" || ck "$out" "eval-fail" "failing eval fallback"
   out="$( ( set -e; set -o pipefail; pv "$TMP/up.clean" ) 2>&1 )"; rc=$?
   ck "$rc" 0 "preview empty-success rc=0 under set -e + pipefail (base aborts at this assignment)"
   printf '%s' "$out" | grep -qi 'up to date' && ck ok ok "flake-only profile + no upgrades: up-to-date line" || ck "$out" "up-to-date" "empty preview message"
@@ -747,6 +779,38 @@ ck "$rc" 0 "targeted upgrade with an upgrade rc=0"
 printf '%s' "$r" | grep -q 'Upgrades applied:' && ck ok ok "targeted success prints the applied block (fails if the tail is gated on arg count)" || ck "$r" "applied-header" "targeted applied block"
 printf '%s' "$r" | grep -q 'hello: 0123456789ab -> fedcba987654' && ck ok ok "targeted success renders its rev transition" || ck "$r" "rendered" "targeted rendered line"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 upgrade makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 upgrade"
+
+# issue #29 review r1 (F2): the applied surface gets the same filtering.
+printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" > "$TMP/up.app.one"
+printf 'hello 1.0.0 2.0.0\n' > "$TMP/vers.app.one"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.app.one" NIXPM_TEST_VERSIONS="$TMP/vers.app.one" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "applied all-changed rc=0"
+printf '%s' "$r" | grep -q 'hello: 1.0.0 -> 2.0.0' && ck ok ok "applied summary renders the version row" || ck "$r" "app-row" "applied version row"
+printf '%s' "$r" | grep -q 'package(s) rebuilt with no version change' && ck "$r" "app-zero" "all-changed applied summary has no count line" || ck ok ok "all-changed applied summary has no count line"
+
+printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" > "$TMP/up.app.dup"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.app.dup" NIXPM_TEST_VERSIONS="$TMP/vers.app.one" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "applied duplicate rc=0"
+ck "$(printf '%s' "$r" | grep -c 'hello: 1.0.0 -> 2.0.0')" 1 "applied duplicate lines render once (fails if sort -u is dropped)"
+printf '%s' "$r" | grep -q 'package(s) rebuilt with no version change' && ck "$r" "app-dup-count" "applied duplicate lines add no rebuild count" || ck ok ok "applied duplicate lines add no rebuild count"
+
+printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old'" > "$TMP/up.app.bad"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.app.bad" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "applied unparseable rc=0"
+printf '%s' "$r" | grep -q 'could not be summarised' && ck ok ok "applied unparseable line is reported" || ck "$r" "app-bad-warn" "applied unparseable warning"
+printf '%s' "$r" | grep -qi 'up to date' && ck "$r" "app-bad-uptodate" "applied unparseable line is not sold as up to date" || ck ok ok "applied unparseable line is not sold as up to date"
+printf '%s' "$r" | grep -q 'Upgrades applied' && ck "$r" "app-bad-applied" "applied unparseable line is not sold as an applied block" || ck ok ok "applied unparseable line is not sold as an applied block"
+
+printf "%s\n" "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" "upgrading 'legacyPackages.x86_64-linux.ghi' from flake 'https://example/old' to 'https://example/new'" > "$TMP/up.app.mix"
+printf 'hello 1.0.0 2.0.0\nghi 3.0.0 3.0.0\n' > "$TMP/vers.app.mix"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.app.mix" NIXPM_TEST_VERSIONS="$TMP/vers.app.mix" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "applied mixed rc=0"
+printf '%s' "$r" | grep -q 'hello: 1.0.0 -> 2.0.0' && ck ok ok "applied mixed renders the changed row" || ck "$r" "app-mix-row" "applied mixed row"
+printf '%s' "$r" | grep -qE '(^|[^0-9])1 package\(s\) rebuilt' && ck ok ok "applied mixed counts the suppressed row" || ck "$r" "app-mix-count" "applied mixed count"
+printf 'hello 1.0.0 1.0.0\nghi 3.0.0 3.0.0\n' > "$TMP/vers.app.same"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/up.app.mix" NIXPM_TEST_VERSIONS="$TMP/vers.app.same" NIXPM_MIN_INDEX_MEM_MB=0 run "$V2P" upgrade 2>&1)"; rc=$?
+ck "$rc" 0 "applied all-same rc=0"
+printf '%s' "$r" | grep -q 'Upgrades applied: 2 package(s) rebuilt with no version change' && ck ok ok "applied all-same collapses to one line with the right count" || ck "$r" "app-same" "applied all-same line"
 
 
 # issue #16: upgrade-all must stay visible when the dry run finds nothing
