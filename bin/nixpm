@@ -32,7 +32,7 @@ fi
 # ---------------------------------------------------------------------------
 # Hardcoded globals (override via config or env)
 # ---------------------------------------------------------------------------
-readonly NIXPM_VERSION="0.4.1"
+readonly NIXPM_VERSION="0.4.2"
 
 # ---------------------------------------------------------------------------
 # Configuration (sourced from file, optional)
