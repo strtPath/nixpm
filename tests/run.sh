@@ -116,7 +116,7 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
 
   step "R3 _effective_mem_mb detection"
   m="$(NIXPM_MEMINFO_FILE=$TMP/mi _effective_mem_mb)"
-  ck "$m" 7812 "MemTotal kB -> MB (no MemAvailable present)"
+  ck "$m" 7812 "MemTotal kB -> MiB (no MemAvailable present)"
   m="$(NIXPM_MEMINFO_FILE=$TMP/mi_avail _effective_mem_mb)"
   ck "$m" 2929 "MemAvailable wins over MemTotal"
   printf '3221225472\n' > "$TMP/cg"
@@ -135,9 +135,41 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   ( NIXPM_MIN_INDEX_MEM_MB=6144 _full_eval_gate 'x' ) 2>/dev/null; ck "$?" 0 "big-enough passes"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' ) > "$TMP/g.out" 2>&1; ck "$?" 1 "below-threshold refuses"
   grep -q 'NIXPM_MIN_INDEX_MEM_MB=0' "$TMP/g.out" && ck ok ok "refusal names the override" || ck miss ok "override hint"
+  grep -qE 'found [0-9]+MiB' "$TMP/g.out" && ck ok ok "refusal reports MiB, not MB" || ck "$(cat "$TMP/g.out")" mib "MiB wording"
+  grep -qE 'needs ~[0-9]+GiB' "$TMP/g.out" && ck ok ok "requirement is labelled GiB, not GB" || ck "$(cat "$TMP/g.out")" gib "GiB wording"
+  # need=7000 is not a multiple of 1024: ceil is 7, floor is 6, a 2048 divisor
+  # is 3 and a hardcoded number is 99. Pin the value, not just the label.
+  printf 'MemTotal: 6000000 kB\n' > "$TMP/mi_odd"   # 5859 MiB
+  ( NIXPM_MIN_INDEX_MEM_MB=7000 NIXPM_MEMINFO_FILE="$TMP/mi_odd" _full_eval_gate 'x' ) > "$TMP/g3.out" 2>&1
+  grep -qxF '==> Low-RAM mode: x needs ~7GiB of memory (found 5859MiB) and can freeze this machine.' "$TMP/g3.out" \
+    && ck ok ok "requirement is ceil(need/1024), not floor, a divisor slip or a constant" \
+    || ck "$(cat "$TMP/g3.out")" ceil "requirement value"
+  ( NIXPM_MIN_INDEX_MEM_MB=6144 NIXPM_MEMINFO_FILE="$TMP/mi_odd" _full_eval_gate 'x' ) > "$TMP/g4.out" 2>&1
+  grep -qF 'needs ~6GiB of memory (found 5859MiB)' "$TMP/g4.out" \
+    && ck ok ok "6144 MiB is ~6GiB (kills +1024, /1024+1 and decimal-divisor spellings)" \
+    || ck "$(cat "$TMP/g4.out")" ceil-boundary "ceil boundary"
+  # A single sample cannot separate ceil(need/1024) from (need+b)/1024 for
+  # an arbitrary b. r=0 and r=1 already pin it: r=0 (need=6144) passes only
+  # b in [0,1023], r=1 (need=6145) only b in [1023,2046], so the two meet at
+  # b=1023 alone. r=0 is the only row that kills b=1024 (the +1024 nudge);
+  # r=1 the only one that kills b in [512,1022]. r=512/r=1023 are cheap
+  # extra samples; the discrimination rests on r=0 and r=1.
+  # Oracle: smallest k with k*1024 >= need, by a loop, not the +1023 trick.
+  printf 'MemTotal: 1024000 kB\n' > "$TMP/mi_low"
+  bad=""
+  for r in 0 1 512 1023; do
+    need=$((6144 + r)); k=0
+    while (( k * 1024 < need )); do k=$((k + 1)); done
+    out="$(NIXPM_MIN_INDEX_MEM_MB="$need" NIXPM_MEMINFO_FILE="$TMP/mi_low" _full_eval_gate 'x' 2>&1)"
+    printf '%s\n' "$out" | grep -q "needs ~${k}GiB of memory" || bad="${bad:+$bad }r=${r}(want ${k})"
+  done
+  ck "$bad" "" "ceil pinned at residues 0/1/512/1023 (independent oracle)"
   grep -q 'install <name>' "$TMP/g.out" && ck ok ok "search hint owned by gate" || ck miss ok "gate hint"
   ( NIXPM_MIN_INDEX_MEM_MB=8192 _full_eval_gate 'x' upgrade ) > "$TMP/g2.out" 2>&1
   grep -q 'upgrade <name>' "$TMP/g2.out" && ck ok ok "upgrade hint for upgrade op" || ck miss ok "upgrade hint"
+  ( NIXPM_MIN_INDEX_MEM_MB=8192 NIXPM_MEMINFO_FILE="$TMP/mi" _full_eval_gate 'x' ) > "$TMP/g5.out" 2> "$TMP/g5.err"
+  ck "$(wc -c < "$TMP/g5.out" | tr -d ' ')" 0 "gate refusal writes nothing to stdout (never lands in a redirected result)"
+  grep -q 'Low-RAM mode' "$TMP/g5.err" && ck ok ok "gate refusal lands on stderr" || ck "$(cat "$TMP/g5.err")" gate-stderr "gate stderr"
   ( NIXPM_MEMINFO_FILE=$TMP/missing NIXPM_MIN_INDEX_MEM_MB=999999 _full_eval_gate 'x' ) 2>/dev/null
   ck "$?" 0 "unknown size never refuses"
 
@@ -419,6 +451,8 @@ r="$(run "$NONIXPATH" --version 2>&1)"; rc=$?
 ck "$rc|$r" "0|nixpm $srcver" "--version works with no nix and prints the source version (R1)"
 r="$(run "$NONIXPATH" help 2>&1)"; rc=$?
 ck "$rc" 0 "help works with no nix (R1)"
+printf '%s\n' "$r" | grep -q 'much RAM, in MiB' \
+  && ck ok ok "help labels the gate in MiB" || ck "$r" help-mib "help MiB"
 printf '%s' "$r" | grep -q '"info" refuse' && ck ok ok "help low-RAM note names info (#12 review)" || ck miss ok "help names info"
 r="$(run "$NONIXPATH" install x 2>&1)"; rc=$?
 printf '%s' "$r" | grep -qF '\n' && haslit=yes || haslit=no

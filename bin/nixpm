@@ -226,7 +226,7 @@ _nix_x_unfree() {
 # of single packages) never full-evals and stays ungated.
 # ---------------------------------------------------------------------------
 
-# Effective memory in MB: MemAvailable when present (MemTotal otherwise, for
+# Effective memory in MiB: MemAvailable when present (MemTotal otherwise, for
 # old kernels), capped by any cgroup limit that applies (containers).
 # MemAvailable is the honest metric: the whole point of the gate is to avoid
 # an OOM freeze, and a loaded 8GB box does not have 8GB of headroom.
@@ -268,7 +268,7 @@ _full_eval_gate() {
     upgrade) hint="Upgrade packages one at a time — 'nixpm upgrade <name>' only touches that one." ;;
     *)       hint="Install packages directly by name — 'nixpm install <name>' instantiates only that one attr." ;;
   esac
-  err "Low-RAM mode: ${what} needs ~$(( (need + 1023) / 1024 ))GB of memory (found ${mem}MB) and can freeze this machine."
+  err "Low-RAM mode: ${what} needs ~$(( (need + 1023) / 1024 ))GiB of memory (found ${mem}MiB) and can freeze this machine."
   err "$hint"
   err "Or set NIXPM_MIN_INDEX_MEM_MB=0 to try anyway."
   return 1
@@ -1696,7 +1696,7 @@ ${C_B}Configuration:${C_RST} ~/.config/nixpm/config (bash-sourced)
   NIXPM_SEARCH_WORKERS=4        # Eval workers on cold index build (upstream nix
                                 # ignores this; Determinate Nix honours it)
   NIXPM_MIN_INDEX_MEM_MB=6144   # Refuse full-package-set operations below this
-                                # much RAM, in MB (0 = disable the guard)
+                                # much RAM, in MiB (0 = disable the guard)
 
 ${C_B}Notes:${C_RST}
   * "auto" (default) restarts the session only when a supported DE/WM
