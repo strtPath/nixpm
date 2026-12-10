@@ -243,7 +243,7 @@ If you interrupt a cold search-index build, a temporary file may be left in
   and the update preview; nixpm uses v2 when your profile was created or
   converted by `nix profile`, or when no profile link is recognised on Nix
   2.15+. jq is optional on the v1 (`nix-env`) backend, where it only
-  pretty-prints `info` output. Install it with
+  pretty-prints `info` output. On v2, install it with
   `nix profile install nixpkgs#jq`.
 
 ---
