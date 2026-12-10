@@ -238,10 +238,12 @@ If you interrupt a cold search-index build, a temporary file may be left in
 
 - [Nix](https://nixos.org/download/) package manager (multi-user mode recommended)
 - Bash 4.0+
-- `jq` — required by the v2 (`nix profile`) backend, which nixpm uses when your
-  profile is managed with `nix profile`; optional on the v1 (`nix-env`)
-  backend, where it only pretty-prints `info` output. Install it with
-  `nix profile install nixpkgs#jq`.
+- `jq` — required by the v2 (`nix profile`) backend for the verbs that read the
+  profile (`list`, `apps`, `list-derivations`, `install`, `remove`, `upgrade`);
+  nixpm uses v2 when your profile was created or converted by `nix profile`, or
+  when no profile link is recognised on Nix 2.15+. jq is optional on the v1
+  (`nix-env`) backend, where it only pretty-prints `info` output. Install it
+  with `nix profile install nixpkgs#jq`.
 
 ---
 
