@@ -238,7 +238,10 @@ If you interrupt a cold search-index build, a temporary file may be left in
 
 - [Nix](https://nixos.org/download/) package manager (multi-user mode recommended)
 - Bash 4.0+
-- `jq` (optional — pretty-prints `info` output; without it, `info` shows the raw JSON)
+- `jq` — required by the v2 (`nix profile`) backend, which nixpm uses when your
+  profile is managed with `nix profile`; optional on the v1 (`nix-env`)
+  backend, where it only pretty-prints `info` output. Install it with
+  `nix profile install nixpkgs#jq`.
 
 ---
 
