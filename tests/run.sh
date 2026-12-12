@@ -337,6 +337,8 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
     && ck "$out" lstjson-raw "_profile_list_json leaked a raw jq error" || ck ok ok "_profile_list_json: no raw jq error"
   out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.clean" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NOJQPATH" _preview_updates_v2 2>&1)"; rc=$?
   ck "$rc" 1 "the update preview exits 1 without jq"
+  printf '%s' "$out" | grep -q 'command not found' \
+    && ck "$out" prev-raw "update preview leaked a raw jq error" || ck ok ok "update preview: no raw jq error"
   printf '%s' "$out" | grep -q "the v2 (nix profile) backend requires 'jq'" \
     && ck ok ok "update preview: spec R3 message" || ck "$out" prev-r3 "preview R3 text"
   printf '%s' "$out" | grep -q 'nix profile install nixpkgs#jq' \
