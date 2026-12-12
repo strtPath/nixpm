@@ -323,6 +323,25 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.v3mix" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _v2_path_element_count)"
   ck "$out" 2 "schema v3: the two elements without originalUrl count as non-flake (fails if the predicate is inverted)"
 
+  step "issue #36: no-jq guards in the sourced helpers"
+  # Every v2 verb calls _require_jq in the main shell; _profile_list_json
+  # carries its own die as the second line of defence. Both must exit 1 with
+  # spec R3's message, never a raw 'jq: command not found'.
+  out="$(PATH="$TMP/shim:$NOJQPATH" _profile_list_json 2>&1)"; rc=$?
+  ck "$rc" 1 "_profile_list_json dies without jq"
+  printf '%s' "$out" | grep -q "the v2 (nix profile) backend requires 'jq'" \
+    && ck ok ok "_profile_list_json: spec R3 message" || ck "$out" lstjson-r3 "list-json R3 text"
+  printf '%s' "$out" | grep -q 'nix profile install nixpkgs#jq' \
+    && ck ok ok "_profile_list_json: names the fix" || ck "$out" lstjson-fix "list-json fix text"
+  printf '%s' "$out" | grep -q 'command not found' \
+    && ck "$out" lstjson-raw "_profile_list_json leaked a raw jq error" || ck ok ok "_profile_list_json: no raw jq error"
+  out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.clean" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NOJQPATH" _preview_updates_v2 2>&1)"; rc=$?
+  ck "$rc" 1 "the update preview exits 1 without jq"
+  printf '%s' "$out" | grep -q "the v2 (nix profile) backend requires 'jq'" \
+    && ck ok ok "update preview: spec R3 message" || ck "$out" prev-r3 "preview R3 text"
+  printf '%s' "$out" | grep -q 'nix profile install nixpkgs#jq' \
+    && ck ok ok "update preview: names the fix" || ck "$out" prev-fix "preview fix text"
+
   step "issue #17: preview honours NIXPM_ALLOW_UNFREE (sourced helper)"
   NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
   : > "$TMP/log"
@@ -667,11 +686,30 @@ grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "install -> nix p
 grep -q 'nix-env -iA' "$TMP/log" && ck called ok "install makes NO nix-env -iA call" || ck ok ok "no nix-env -iA on v2"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 install makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 install"
 
+# Issue #36: the no-jq die is a per-verb contract, not a list-only quirk.
+# These rows pin what a user sees on each verb — exit 1, the spec R3 message,
+# no raw jq noise — rather than one particular guard line. _require_jq is the
+# first line of defence; _profile_list_json's own die is the second.
+nojq_die(){
+  local label="$1"; shift
+  local r rc
+  r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$TMP/shim:$NOJQPATH" "$@" 2>&1)"; rc=$?
+  ck "$rc" 1 "jq missing: $label exits 1"
+  printf '%s' "$r" | grep -q "the v2 (nix profile) backend requires 'jq'" \
+    && ck ok ok "$label: spec R3 message" || ck "$r" r3 "$label R3 message"
+  printf '%s' "$r" | grep -q 'nix profile install nixpkgs#jq' \
+    && ck ok ok "$label: names the fix" || ck "$r" jq-fix "$label fix text"
+  printf '%s' "$r" | grep -q 'command not found' \
+    && ck "$r" raw-jq "$label leaked a raw jq error" || ck ok ok "$label: no raw jq error"
+}
+
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$TMP/shim:$NOJQPATH" list 2>&1)"; rc=$?
-ck "$rc" 1 "jq missing: v2 list exits 1 (M1: die not swallowed by the subshell)"
-printf '%s' "$r" | grep -q "nix profile install nixpkgs#jq" && ck ok ok "jq message names the fix verbatim" || ck "$r" "jq-msg" "jq message"
-printf '%s' "$r" | grep -q 'command not found' && ck "$r" "no-raw-jq-error" "no raw 'jq: command not found' leak" || ck ok ok "no raw jq error"
+nojq_die "v2 list (M1: die not swallowed by the subshell)" list
+nojq_die apps apps
+nojq_die list-derivations list-derivations
+nojq_die install install hello
+nojq_die remove remove hello
+nojq_die upgrade upgrade hello
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
