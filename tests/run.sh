@@ -1286,6 +1286,58 @@ r="$( cd "$TMP" && NIXPM_PROFILE_DIR="$VP1" NIXPM_TEST_CHANNEL_FAIL=1 run "$V2P"
 ck "$rc" 1 "v1 update exits nonzero when the channel refresh fails (no silent 0)"
 printf '%s' "$r" | grep -q 'nix-channel --update failed' && ck ok ok "v1 update names the failed channel refresh" || ck "$r" "msg" "v1 update failure message"
 
+step "issue #38: update refuses positional arguments (D1)"
+LIT38="==> Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade filelight'."
+LIT38F="==> Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade <pkg>'."
+LIT38A="==> Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade a'."
+
+# rows 1-3: v2, named package (rc / stdout+literal / zero calls)
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update filelight 2>"$TMP/e38")"; rc=$?
+ck "$rc" 1 "v2 update <pkg>: rc=1"
+[[ -z "$r" ]] && ck empty empty "v2 refusal: stdout is empty" || ck "$r" empty "v2 refusal stdout"
+grep -qxF "$LIT38" "$TMP/e38" && ck ok ok "v2 refusal: exact literal on stderr" || ck "$(cat "$TMP/e38")" "$LIT38" "v2 refusal literal"
+[[ ! -s "$TMP/log" ]] && ck ok ok "v2 refusal: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "v2 refusal log"
+
+# rows 4-6: v1, named package (rc / stdout+literal / no nix-channel)
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update filelight 2>"$TMP/e38")"; rc=$?
+ck "$rc" 1 "v1 update <pkg>: rc=1"
+[[ -z "$r" ]] && ck empty empty "v1 refusal: stdout is empty" || ck "$r" empty "v1 refusal stdout"
+grep -qxF "$LIT38" "$TMP/e38" && ck ok ok "v1 refusal: exact literal on stderr" || ck "$(cat "$TMP/e38")" "$LIT38" "v1 refusal literal"
+grep -q 'nix-channel --update' "$TMP/log" && ck called ok "v1 refusal: no nix-channel --update" || ck ok ok "v1 refusal ran no refresh"
+
+# row 7: bad ref + positional (precedence)
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" update filelight 2>&1)"; rc=$?
+ck "$rc" 1 "bad ref + <pkg>: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38" && ck ok ok "bad ref + <pkg>: exact argument-refusal literal (precedence)" || ck "$r" "$LIT38" "precedence literal"
+
+# row 8: empty string positional
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update "" 2>&1)"; rc=$?
+ck "$rc" 1 "update '': rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38F" && ck ok ok "update '': <pkg> fallback literal" || ck "$r" "$LIT38F" "empty-arg literal"
+
+# row 9: bare -- (flag-shaped positional)
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update -- 2>&1)"; rc=$?
+ck "$rc" 1 "update --: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38F" && ck ok ok "update --: <pkg> fallback literal" || ck "$r" "$LIT38F" "dashdash literal"
+
+# row 10: two positionals ($1, not $*)
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update a b 2>&1)"; rc=$?
+ck "$rc" 1 "update a b: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38A" && ck ok ok "update a b: names only the first positional" || ck "$r" "$LIT38A" "two-arg literal"
+
+# rows 11-14: controls, bare update (stdin closed: the preview prompt is TTY-gated)
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "bare v2 update: rc=0"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "bare v1 update: rc=0"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update --no-restart </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "v2 update --no-restart: rc=0 (flag stripped)"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update --no-restart </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "v1 update --no-restart: rc=0 (flag stripped)"
+
 cat > "$TMP/shim/nix-env" <<EOF
 #!/bin/bash
 exit 3
