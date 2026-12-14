@@ -1407,6 +1407,11 @@ _update_index() {
 }
 
 cmd_update() {
+  if (( $# > 0 )); then
+    local hint="${1:-}"
+    [[ -z "$hint" || "$hint" == -* ]] && hint="<pkg>"
+    die "Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade ${hint}'."
+  fi
   local rc=0
   if [[ "$(_backend)" == "v2" ]]; then
     _update_index_v2 || rc=$?
