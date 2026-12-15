@@ -50,10 +50,22 @@ if [[ -n "\${NIXPM_TEST_PLIST_FAIL:-}" && "\$*" == *"profile list --json"* ]]; t
 fi
 if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
 if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
+if [[ -n "\${NIXPM_TEST_REGISTRY_LIST_FAIL_ON:-}" && "\$*" == *"registry list"* ]]; then
+  c="\${NIXPM_TEST_REGISTRY_LIST_COUNT:-$TMP/reglist.count}"
+  n=0; [[ -f "\$c" ]] && n="\$(cat "\$c")"
+  n=\$((n + 1)); printf '%s\\n' "\$n" > "\$c"
+  if [[ "\$n" -eq "\$NIXPM_TEST_REGISTRY_LIST_FAIL_ON" ]]; then
+    echo "error: simulated registry read failure" >&2
+    exit 1
+  fi
+fi
 if [[ -n "\${NIXPM_TEST_REGISTRY:-}" && "\$*" == *"registry list"* ]]; then cat "\$NIXPM_TEST_REGISTRY"; exit 0; fi
 if [[ -n "\${NIXPM_TEST_REGISTRY_LIST_FAIL:-}" && "\$*" == *"registry list"* ]]; then
   echo "error: simulated registry read failure" >&2
   exit 1
+fi
+if [[ -n "\${NIXPM_TEST_PIN_CLOBBER_ANY:-}" && "\$*" == *"registry pin"* ]]; then
+  printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
 fi
 if [[ -n "\${NIXPM_TEST_PIN_HARD_FAIL:-}" && "\$*" == *"registry pin"* ]]; then
   [[ -n "\${NIXPM_TEST_PIN_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
@@ -88,6 +100,10 @@ if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm
 if [[ "\$*" == *"registry remove"* ]]; then
   [[ -n "\${NIXPM_TEST_REMOVE_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
   if [[ -n "\${NIXPM_TEST_REMOVE_FAIL_BASE:-}" && "\${*: -2}" == "remove nixpkgs" ]]; then
+    echo "error: simulated remove failure" >&2
+    exit 1
+  fi
+  if [[ -n "\${NIXPM_TEST_REMOVE_FAIL_EXACT:-}" && "\${*: -2}" != "remove nixpkgs" ]]; then
     echo "error: simulated remove failure" >&2
     exit 1
   fi
@@ -322,6 +338,27 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   printf '%s\n' '{"version":3,"elements":{"a":{"active":true,"priority":5,"storePaths":["/nix/store/xxxastorehash000000000-a-1.0"]},"c":{"active":true,"priority":5,"storePaths":["/nix/store/zzzcstorehash000000000-c-1.1"]},"b":{"active":true,"attrPath":"legacyPackages.x86_64-linux.b","originalUrl":"flake:nixpkgs","outputs":null,"priority":5,"storePaths":["/nix/store/yyybstorehash000000000-b-2.0"],"url":"https://example/nixexprs.tar.zst"}}}' > "$TMP/up.v3mix"
   out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.v3mix" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _v2_path_element_count)"
   ck "$out" 2 "schema v3: the two elements without originalUrl count as non-flake (fails if the predicate is inverted)"
+
+  step "issue #36: no-jq guards in the sourced helpers"
+  # Every v2 verb calls _require_jq in the main shell; _profile_list_json
+  # carries its own die as the second line of defence. Both must exit 1 with
+  # spec R3's message, never a raw 'jq: command not found'.
+  out="$(PATH="$TMP/shim:$NOJQPATH" _profile_list_json 2>&1)"; rc=$?
+  ck "$rc" 1 "_profile_list_json dies without jq"
+  printf '%s' "$out" | grep -q "the v2 (nix profile) backend requires 'jq'" \
+    && ck ok ok "_profile_list_json: spec R3 message" || ck "$out" lstjson-r3 "list-json R3 text"
+  printf '%s' "$out" | grep -q 'nix profile install nixpkgs#jq' \
+    && ck ok ok "_profile_list_json: names the fix" || ck "$out" lstjson-fix "list-json fix text"
+  printf '%s' "$out" | grep -q 'command not found' \
+    && ck "$out" lstjson-raw "_profile_list_json leaked a raw jq error" || ck ok ok "_profile_list_json: no raw jq error"
+  out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.clean" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NOJQPATH" _preview_updates_v2 2>&1)"; rc=$?
+  ck "$rc" 1 "the update preview exits 1 without jq"
+  printf '%s' "$out" | grep -q 'command not found' \
+    && ck "$out" prev-raw "update preview leaked a raw jq error" || ck ok ok "update preview: no raw jq error"
+  printf '%s' "$out" | grep -q "the v2 (nix profile) backend requires 'jq'" \
+    && ck ok ok "update preview: spec R3 message" || ck "$out" prev-r3 "preview R3 text"
+  printf '%s' "$out" | grep -q 'nix profile install nixpkgs#jq' \
+    && ck ok ok "update preview: names the fix" || ck "$out" prev-fix "preview fix text"
 
   step "issue #17: preview honours NIXPM_ALLOW_UNFREE (sourced helper)"
   NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
@@ -667,11 +704,30 @@ grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "install -> nix p
 grep -q 'nix-env -iA' "$TMP/log" && ck called ok "install makes NO nix-env -iA call" || ck ok ok "no nix-env -iA on v2"
 v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "v2 install makes ZERO nix-env/nix-channel calls" || ck ok ok "no v1 calls on v2 install"
 
+# Issue #36: the no-jq die is a per-verb contract, not a list-only quirk.
+# These rows pin what a user sees on each verb — exit 1, the spec R3 message,
+# no raw jq noise — rather than one particular guard line. _require_jq is the
+# first line of defence; _profile_list_json's own die is the second.
+nojq_die(){
+  local label="$1"; shift
+  local r rc
+  r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$TMP/shim:$NOJQPATH" "$@" 2>&1)"; rc=$?
+  ck "$rc" 1 "jq missing: $label exits 1"
+  printf '%s' "$r" | grep -q "the v2 (nix profile) backend requires 'jq'" \
+    && ck ok ok "$label: spec R3 message" || ck "$r" r3 "$label R3 message"
+  printf '%s' "$r" | grep -q 'nix profile install nixpkgs#jq' \
+    && ck ok ok "$label: names the fix" || ck "$r" jq-fix "$label fix text"
+  printf '%s' "$r" | grep -q 'command not found' \
+    && ck "$r" raw-jq "$label leaked a raw jq error" || ck ok ok "$label: no raw jq error"
+}
+
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$TMP/shim:$NOJQPATH" list 2>&1)"; rc=$?
-ck "$rc" 1 "jq missing: v2 list exits 1 (M1: die not swallowed by the subshell)"
-printf '%s' "$r" | grep -q "nix profile install nixpkgs#jq" && ck ok ok "jq message names the fix verbatim" || ck "$r" "jq-msg" "jq message"
-printf '%s' "$r" | grep -q 'command not found' && ck "$r" "no-raw-jq-error" "no raw 'jq: command not found' leak" || ck ok ok "no raw jq error"
+nojq_die "v2 list (M1: die not swallowed by the subshell)" list
+nojq_die apps apps
+nojq_die list-derivations list-derivations
+nojq_die install install hello
+nojq_die remove remove hello
+nojq_die upgrade upgrade hello
 
 : > "$TMP/log"
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
@@ -748,6 +804,104 @@ ck "$rc" 1 "retry-path failure rc=1"
 printf '%s' "$r" | grep -q 'even after removing the stale entry' && ck ok ok "retry-path failure reports the dead end" || ck "$r" "msg" "retry failure message"
 ck "$(cat "$H/.config/nix/registry.json")" "$(cat "$TMP/reg-before")" "retry-path failure restores the registry"
 rm -f "$H/.config/nix/registry.json"
+
+# Issue #28 R2: per-entry replacement warnings. Warn once for each cleared
+# entry, naming that entry's own ref and URL; channel snapshots are silent.
+printf 'user   flake:nixpkgs https://example.test/fork-base.tar.zst\nuser   flake:nixpkgs/nixos-24.05 https://example.test/fork-branch.tar.zst\n' > "$TMP/reg-fork"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-fork" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: fork exact+base pins update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 2 "R2: exact+base fork pins emit exactly 2 warnings"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs/nixos-24.05' pin (https://example.test/fork-branch.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: exact warn names the branch ref and its url" || ck "$r" "exact-warn" "R2 exact warn line"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs' pin (https://example.test/fork-base.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: base warn names nixpkgs and its url" || ck "$r" "base-warn" "R2 base warn line"
+
+# Default ref with a fork pin: one warning, never an extra base pair.
+printf 'user   flake:nixpkgs https://example.test/fork-base.tar.zst\n' > "$TMP/reg-fork-default"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg-fork-default" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: default ref fork pin update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 1 "R2: default ref + fork pin emits exactly 1 warning"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs' pin (https://example.test/fork-base.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: default-ref warn names nixpkgs and its url" || ck "$r" "default-warn" "R2 default warn line"
+
+# Channel URLs are excluded in both slots; cross the two prefixes so each
+# exclusion condition is exercised in the exact and the base position (MED-1).
+printf 'user   flake:nixpkgs/nixos-24.05 https://releases.nixos.org/branch.tar.zst\nuser   flake:nixpkgs https://channels.nixos.org/base.tar.zst\n' > "$TMP/reg-chan1"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-chan1" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: channel urls (exact=releases, base=channels) update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 0 "R2: exact=releases base=channels emit 0 warnings"
+printf 'user   flake:nixpkgs/nixos-24.05 https://channels.nixos.org/branch.tar.zst\nuser   flake:nixpkgs https://releases.nixos.org/base.tar.zst\n' > "$TMP/reg-chan2"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-chan2" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: channel urls (exact=channels, base=releases) update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 0 "R2: exact=channels base=releases emit 0 warnings"
+
+# Branch ref with an exact entry only: the single cleared entry warns once.
+printf 'user   flake:nixpkgs/nixos-24.05 https://example.test/exact-only.tar.zst\n' > "$TMP/reg-exact-only"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-exact-only" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: exact-only branch pin update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 1 "R2: exact-only branch pin emits exactly 1 warning"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs/nixos-24.05' pin (https://example.test/exact-only.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: exact-only warn names the branch ref and its url" || ck "$r" "exact-only-warn" "R2 exact-only warn line"
+
+# No entries at all: nothing replaced, no warning.
+: > "$TMP/reg-empty"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-empty" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: empty registry update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 0 "R2: no entries emit 0 warnings"
+
+# Issue #28 R3: the restore message says whether a pin actually existed.
+mkdir -p "$H/.config/nix"
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-empty" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "R3: no-entry hard-fail rc=1"
+printf '%s\n' "$r" | grep -qxF "==> nix registry pin 'nixpkgs/nixos-24.05' failed; the registry file was restored (no pin was written)." \
+  && ck ok ok "R3: no-entry failure says the registry file was restored (no pin written)" || ck "$r" "no-pin-msg" "R3 no-pin wording"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "R3: no-entry failure restored the registry file"
+
+printf 'user   flake:nixpkgs/nixos-24.05 https://releases.nixos.org/branch.tar.zst\n' > "$TMP/reg-exact"
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-exact" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "R3: exact-entry hard-fail rc=1"
+printf '%s\n' "$r" | grep -qxF "==> nix registry pin 'nixpkgs/nixos-24.05' failed; the previous pin was restored." \
+  && ck ok ok "R3: exact-entry failure says the previous pin was restored" || ck "$r" "prev-msg" "R3 exact previous-pin wording"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "R3: exact-entry failure restored the registry file"
+
+printf 'user   flake:nixpkgs https://releases.nixos.org/base.tar.zst\n' > "$TMP/reg-base-only"
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-base-only" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "R3: base-only-entry hard-fail rc=1"
+printf '%s\n' "$r" | grep -qxF "==> nix registry pin 'nixpkgs/nixos-24.05' failed; the previous pin was restored." \
+  && ck ok ok "R3: base-only entry failure says the previous pin was restored" || ck "$r" "base-prev-msg" "R3 base-only previous-pin wording"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "R3: base-only failure restored the registry file"
+
+# Issue #28 R4 T1: failed exact clear restores the original file and never pins.
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-exact" NIXPM_TEST_REMOVE_FAIL_EXACT=1 NIXPM_TEST_REMOVE_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "T1: branch ref + exact remove failure rc=1"
+printf '%s\n' "$r" | grep -q "Could not clear the existing 'nixpkgs/nixos-24.05' pin" \
+  && ck ok ok "T1: failed exact clear names the entry" || ck "$r" "clear-msg" "T1 clear failure message"
+grep -q 'registry pin' "$TMP/log" && ck "$(cat "$TMP/log")" "no-pin" "T1 pin called after failed clear" || ck ok ok "T1: no pin call after failed exact clear"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T1: registry file restored to the original (clobber gone)"
+
+# Issue #28 R4 T2: a registry with no entry for the ref is still backed up and
+# restored when the pin clobbers it and fails (unconditional backup).
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg-empty" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "T2: no-entry clobbering pin failure rc=1"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T2: registry file without an entry comes back after clobber"
+
+# Issue #28 R4 T3: exact registry read succeeds, base read fails (2nd call).
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+rm -f "$TMP/reglist.count"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-base-only" NIXPM_TEST_REGISTRY_LIST_FAIL_ON=2 NIXPM_TEST_PIN_CLOBBER_ANY=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "T3: base registry read failure rc=1"
+printf '%s\n' "$r" | grep -qF "Could not read the flake registry ('nix registry list' failed); refusing to pin blind." \
+  && ck ok ok "T3: base read failure names the refusal" || ck "$r" "read-msg" "T3 read failure message"
+ck "$(grep -c 'registry list' "$TMP/log")" 2 "T3: exact read succeeded and base read was the 2nd registry list call"
+grep -q 'registry pin' "$TMP/log" && ck "$(cat "$TMP/log")" "no-pin" "T3 pin called after failed base read" || ck ok ok "T3: no pin call after failed base read"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T3: registry file unchanged after failed read"
 
 ln -sf "$TMP/v2store/xyz-profile" "$VP/channels-1-link"
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" generations 2>&1)"; rc=$?
@@ -1245,6 +1399,178 @@ ck "$r" "$(printf '%s\n' '==> Installed packages with .desktop files:' 'v1pkg-1.
 r="$( cd "$TMP" && NIXPM_PROFILE_DIR="$VP1" NIXPM_TEST_CHANNEL_FAIL=1 run "$V2P" update 2>&1)"; rc=$?
 ck "$rc" 1 "v1 update exits nonzero when the channel refresh fails (no silent 0)"
 printf '%s' "$r" | grep -q 'nix-channel --update failed' && ck ok ok "v1 update names the failed channel refresh" || ck "$r" "msg" "v1 update failure message"
+
+step "issue #38: update refuses positional arguments (D1)"
+LIT38="==> Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade filelight'."
+LIT38F="==> Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade <pkg>'."
+LIT38A="==> Usage: nixpm update — refreshes the package index; it takes no package names. To upgrade one package: 'nixpm upgrade a'."
+
+# rows 1-3: v2, named package (rc / stdout+literal / zero calls)
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update filelight </dev/null 2>"$TMP/e38")"; rc=$?
+ck "$rc" 1 "v2 update <pkg>: rc=1"
+[[ -z "$r" ]] && ck empty empty "v2 refusal: stdout is empty" || ck "$r" empty "v2 refusal stdout"
+grep -qxF "$LIT38" "$TMP/e38" && ck ok ok "v2 refusal: exact literal on stderr" || ck "$(cat "$TMP/e38")" "$LIT38" "v2 refusal literal"
+[[ ! -s "$TMP/log" ]] && ck ok ok "v2 refusal: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "v2 refusal log"
+
+# rows 4-6: v1, named package (rc / stdout+literal / no nix-channel)
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update filelight </dev/null 2>"$TMP/e38")"; rc=$?
+ck "$rc" 1 "v1 update <pkg>: rc=1"
+[[ -z "$r" ]] && ck empty empty "v1 refusal: stdout is empty" || ck "$r" empty "v1 refusal stdout"
+grep -qxF "$LIT38" "$TMP/e38" && ck ok ok "v1 refusal: exact literal on stderr" || ck "$(cat "$TMP/e38")" "$LIT38" "v1 refusal literal"
+grep -q 'nix-channel --update' "$TMP/log" && ck called ok "v1 refusal: no nix-channel --update" || ck ok ok "v1 refusal ran no refresh"
+
+# row 7: bad ref + positional (precedence)
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixos-24.05 run "$V2P" update filelight </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "bad ref + <pkg>: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38" && ck ok ok "bad ref + <pkg>: exact argument-refusal literal (precedence)" || ck "$r" "$LIT38" "precedence literal"
+
+# row 8: empty string positional
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update "" </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "update '': rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38F" && ck ok ok "update '': <pkg> fallback literal" || ck "$r" "$LIT38F" "empty-arg literal"
+
+# row 9: bare -- (flag-shaped positional)
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update -- </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "update --: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38F" && ck ok ok "update --: <pkg> fallback literal" || ck "$r" "$LIT38F" "dashdash literal"
+
+# row 10: two positionals ($1, not $*)
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update a b </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "update a b: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT38A" && ck ok ok "update a b: names only the first positional" || ck "$r" "$LIT38A" "two-arg literal"
+
+# rows 11-14: controls, bare update (stdin closed: the preview prompt is TTY-gated)
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "bare v2 update: rc=0"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "bare v1 update: rc=0"
+r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" update --no-restart </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "v2 update --no-restart: rc=0 (flag stripped)"
+r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update --no-restart </dev/null 2>&1)"; rc=$?
+ck "$rc" 0 "v1 update --no-restart: rc=0 (flag stripped)"
+
+step "issue #39: no-arg verbs refuse stray positionals (R1)"
+LIT39_LIST="==> Usage: nixpm list — shows installed packages; it takes no arguments."
+LIT39_LD="==> Usage: nixpm list-derivations — shows profile derivations; it takes no arguments."
+LIT39_APPS="==> Usage: nixpm apps — shows installed apps with launchers; it takes no arguments."
+LIT39_MENU="==> Usage: nixpm restart-menu — reloads the desktop menu; it takes no arguments."
+LIT39_GENS="==> Usage: nixpm generations — lists profile generations; it takes no arguments."
+LIT39_VER="==> Usage: nixpm version — prints the nixpm version; it takes no arguments."
+
+# Every no-arg verb and alias WITH a stray positional: rc 1, the literal
+# usage line on stderr, nothing on stdout, and ZERO nix calls. Bare
+# --version/-V carry no positional and stay rc 0 (pinned below).
+noarg_refuse(){
+  local label="$1" lit="$2"; shift 2
+  local r rc
+  : > "$TMP/log"
+  r="$(run "$V2P" "$@" foo 2>"$TMP/e39")"; rc=$?
+  ck "$rc" 1 "$label + stray positional: rc=1"
+  [[ -z "$r" ]] && ck empty empty "$label refusal: stdout is empty" || ck "$r" empty "$label refusal stdout"
+  grep -qxF "$lit" "$TMP/e39" && ck ok ok "$label refusal: exact literal on stderr" || ck "$(cat "$TMP/e39")" "$lit" "$label refusal literal"
+  [[ ! -s "$TMP/log" ]] && ck ok ok "$label refusal: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "$label refusal log"
+}
+noarg_refuse list              "$LIT39_LIST" list
+noarg_refuse ls                "$LIT39_LIST" ls
+noarg_refuse Q                 "$LIT39_LIST" Q
+noarg_refuse list-derivations  "$LIT39_LD"   list-derivations
+noarg_refuse ld                "$LIT39_LD"   ld
+noarg_refuse apps              "$LIT39_APPS" apps
+noarg_refuse restart-menu      "$LIT39_MENU" restart-menu
+noarg_refuse refresh           "$LIT39_MENU" refresh
+noarg_refuse generations       "$LIT39_GENS" generations
+noarg_refuse gens              "$LIT39_GENS" gens
+noarg_refuse version           "$LIT39_VER"  version
+noarg_refuse --version         "$LIT39_VER"  --version
+noarg_refuse -V                "$LIT39_VER"  -V
+
+# version spellings with a stray positional print the usage, not the version.
+for v in version --version -V; do
+  r="$(run "$V2P" "$v" foo 2>&1)"; rc=$?
+  ck "$rc" 1 "$v foo: rc=1"
+  printf '%s\n' "$r" | grep -qxF "$LIT39_VER" \
+    && ck ok ok "$v foo: prints the usage literal" || ck "$r" "$LIT39_VER" "$v foo usage"
+  printf '%s\n' "$r" | grep -q "nixpm $srcver" \
+    && ck "$r" "no-version" "$v foo printed the version line" || ck ok ok "$v foo: version line not printed"
+done
+
+# bare -V control (bare --version is pinned in the preflight step above).
+r="$(run "$NONIXPATH" -V 2>&1)"; rc=$?
+ck "$rc|$r" "0|nixpm $srcver" "bare -V (no stray positional): rc=0 and prints the version (D7)"
+
+# --no-restart is stripped before the guard; the positional after it still refuses.
+r="$(run "$V2P" list --no-restart 2>&1)"; rc=$?
+ck "$rc" 0 "list --no-restart: rc=0 (flag stripped before the guard)"
+: > "$TMP/log"
+r="$(run "$V2P" list --no-restart foo 2>"$TMP/e39")"; rc=$?
+ck "$rc" 1 "list --no-restart foo: rc=1"
+grep -qxF "$LIT39_LIST" "$TMP/e39" && ck ok ok "list --no-restart foo: exact literal" || ck "$(cat "$TMP/e39")" "$LIT39_LIST" "no-restart refusal literal"
+[[ ! -s "$TMP/log" ]] && ck ok ok "list --no-restart foo: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "no-restart refusal log"
+
+# canonical version --no-restart passes: stripping precedes the guard (D7).
+r="$(run "$V2P" version --no-restart 2>&1)"; rc=$?
+ck "$rc|$r" "0|nixpm $srcver" "version --no-restart: rc=0 and prints the version (D7)"
+
+# D7: leading -V/--version with ANY extra token refuses, --no-restart included.
+for v in --version -V; do
+  : > "$TMP/log"
+  r="$(run "$V2P" "$v" --no-restart 2>"$TMP/e39")"; rc=$?
+  ck "$rc" 1 "$v --no-restart: rc=1 (literal \$# > 1 rule)"
+  [[ -z "$r" ]] && ck empty empty "$v --no-restart: stdout is empty" || ck "$r" empty "$v --no-restart stdout"
+  grep -qxF "$LIT39_VER" "$TMP/e39" && ck ok ok "$v --no-restart: exact literal on stderr" || ck "$(cat "$TMP/e39")" "$LIT39_VER" "$v --no-restart literal"
+  [[ ! -s "$TMP/log" ]] && ck ok ok "$v --no-restart: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "$v --no-restart log"
+done
+
+# --no-restart before the version flag: stripped argv is the bare flag, rc 0.
+r="$(run "$NONIXPATH" --no-restart --version 2>&1)"; rc=$?
+ck "$rc|$r" "0|nixpm $srcver" "--no-restart --version: rc=0 and prints the version"
+
+# empty-string positional still counts (${#args[@]} > 0).
+: > "$TMP/log"
+r="$(run "$V2P" list '' 2>"$TMP/e39")"; rc=$?
+ck "$rc" 1 "list '': rc=1 (empty-string positional counts)"
+grep -qxF "$LIT39_LIST" "$TMP/e39" && ck ok ok "list '': exact literal" || ck "$(cat "$TMP/e39")" "$LIT39_LIST" "empty-arg literal"
+[[ ! -s "$TMP/log" ]] && ck ok ok "list '': ZERO nix calls" || ck "$(cat "$TMP/log")" empty "empty-arg log"
+
+# help stays unguarded (D2).
+r="$(run "$V2P" help foo 2>&1)"; rc=$?
+ck "$rc" 0 "help foo: rc=0 (control, D2)"
+
+# Guard beats the nix preflight: no nix on PATH still reports the usage.
+r="$(run "$NONIXPATH" list hello 2>&1)"; rc=$?
+ck "$rc" 1 "list hello with no nix on PATH: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT39_LIST" \
+  && ck ok ok "no-nix list hello: exact usage literal" || ck "$r" "$LIT39_LIST" "no-nix usage"
+printf '%s' "$r" | grep -q 'not installed' \
+  && ck "$r" "nix-error" "no-nix list hello reported Nix is not installed" || ck ok ok "no-nix list hello: usage, not 'Nix is not installed'"
+
+# Same with no profile link present, and the shim log stays empty.
+mkdir -p "$TMP/noprof39"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$TMP/noprof39" run "$V2P" list hello 2>&1)"; rc=$?
+ck "$rc" 1 "list hello with no profile link: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT39_LIST" \
+  && ck ok ok "no-profile list hello: exact usage literal" || ck "$r" "$LIT39_LIST" "no-profile usage"
+[[ ! -s "$TMP/log" ]] && ck ok ok "no-profile list hello: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "no-profile log"
+
+# Verbs that take arguments still reach their own paths.
+r="$(run "$V2P" prune 3 </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "prune 3: rc=1 from prune's own empty-profile path"
+printf '%s' "$r" | grep -q 'No user-environment generations found' \
+  && ck ok ok "prune 3 still reaches cmd_prune" || ck "$r" "prune-path" "prune control"
+printf '%s' "$r" | grep -q 'takes no arguments' \
+  && ck "$r" "guard-hit" "prune 3 was refused by the no-arg guard" || ck ok ok "prune 3: guard did not intercept"
+: > "$TMP/log"
+r="$(run "$V2P" search --rebuild q </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "search --rebuild q: rc=1 from the normal no-match path"
+printf '%s' "$r" | grep -q "Searching nixpkgs for 'q'" \
+  && ck ok ok "search --rebuild q reaches cmd_search" || ck "$r" "search-path" "search control"
+printf '%s' "$r" | grep -q "No packages in 'nixpkgs' match 'q'" \
+  && ck ok ok "search --rebuild q: normal no-match message" || ck "$r" "no-match" "search no-match"
+grep -q 'search' "$TMP/log" \
+  && ck ok ok "search --rebuild q made a nix search call (normal path)" || ck "$(cat "$TMP/log")" "search-call" "search control log"
 
 cat > "$TMP/shim/nix-env" <<EOF
 #!/bin/bash
