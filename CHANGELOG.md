@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.4.3
+
+- No-argument verbs refuse stray positional arguments instead of ignoring them:
+  `nixpm update age` exits 1 with the usage line and points at
+  `nixpm upgrade age`; the same guard covers `list`, `list-derivations`,
+  `apps`, `generations`, `version`, `restart-menu` and the leading
+  `--version`/`-V` flags (issues #38, #39).
+- `update` on the v2 backend warns separately about every registry entry it
+  replaces — the exact ref and the base `nixpkgs` entry — and the pin-failure
+  message says "the registry file was restored (no pin was written)" when no
+  previous pin existed (issue #28).
+- README: `jq` is documented as required by the v2 backend
+  (`nix profile install nixpkgs#jq`), and the upgrade-preview and
+  `NIXPM_NIXPKGS` notes are backend-qualified (issues #34, #35).
+
 ## v0.4.2
 
 - The v2 upgrade preview and summary show package versions instead of nixpkgs
