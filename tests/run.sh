@@ -1399,6 +1399,20 @@ grep -qxF "$LIT39_LIST" "$TMP/e39" && ck ok ok "list --no-restart foo: exact lit
 r="$(run "$V2P" version --no-restart 2>&1)"; rc=$?
 ck "$rc|$r" "0|nixpm $srcver" "version --no-restart: rc=0 and prints the version (D7)"
 
+# D7: leading -V/--version with ANY extra token refuses, --no-restart included.
+for v in --version -V; do
+  : > "$TMP/log"
+  r="$(run "$V2P" "$v" --no-restart 2>"$TMP/e39")"; rc=$?
+  ck "$rc" 1 "$v --no-restart: rc=1 (literal \$# > 1 rule)"
+  [[ -z "$r" ]] && ck empty empty "$v --no-restart: stdout is empty" || ck "$r" empty "$v --no-restart stdout"
+  grep -qxF "$LIT39_VER" "$TMP/e39" && ck ok ok "$v --no-restart: exact literal on stderr" || ck "$(cat "$TMP/e39")" "$LIT39_VER" "$v --no-restart literal"
+  [[ ! -s "$TMP/log" ]] && ck ok ok "$v --no-restart: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "$v --no-restart log"
+done
+
+# --no-restart before the version flag: stripped argv is the bare flag, rc 0.
+r="$(run "$NONIXPATH" --no-restart --version 2>&1)"; rc=$?
+ck "$rc|$r" "0|nixpm $srcver" "--no-restart --version: rc=0 and prints the version"
+
 # empty-string positional still counts (${#args[@]} > 0).
 : > "$TMP/log"
 r="$(run "$V2P" list '' 2>"$TMP/e39")"; rc=$?
