@@ -64,6 +64,9 @@ if [[ -n "\${NIXPM_TEST_REGISTRY_LIST_FAIL:-}" && "\$*" == *"registry list"* ]];
   echo "error: simulated registry read failure" >&2
   exit 1
 fi
+if [[ -n "\${NIXPM_TEST_PIN_CLOBBER_ANY:-}" && "\$*" == *"registry pin"* ]]; then
+  printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
+fi
 if [[ -n "\${NIXPM_TEST_PIN_HARD_FAIL:-}" && "\$*" == *"registry pin"* ]]; then
   [[ -n "\${NIXPM_TEST_PIN_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
   echo "error: simulated network failure" >&2
@@ -892,7 +895,7 @@ ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T2: registry file without
 printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
 rm -f "$TMP/reglist.count"
 : > "$TMP/log"
-r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-base-only" NIXPM_TEST_REGISTRY_LIST_FAIL_ON=2 run "$V2P" update 2>&1)"; rc=$?
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-base-only" NIXPM_TEST_REGISTRY_LIST_FAIL_ON=2 NIXPM_TEST_PIN_CLOBBER_ANY=1 run "$V2P" update 2>&1)"; rc=$?
 ck "$rc" 1 "T3: base registry read failure rc=1"
 printf '%s\n' "$r" | grep -qF "Could not read the flake registry ('nix registry list' failed); refusing to pin blind." \
   && ck ok ok "T3: base read failure names the refusal" || ck "$r" "read-msg" "T3 read failure message"
