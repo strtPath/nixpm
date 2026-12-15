@@ -749,7 +749,7 @@ _update_index_v2() {
   # The 2.31 marker retry below is not this guard: 2.36 reports the same
   # shadowing with a different message that names the tarball URL, so the
   # pre-clear, not the retry, is the defence for the branch case.
-  local pin_err rc backup exact base_old old_url
+  local pin_err rc backup exact base_old
   pin_err="$(mktemp)" || die "Failed to create a temporary file."
   if ! exact="$(_registry_user_url "$NIXPM_NIXPKGS")"; then
     rm -f "$pin_err"
@@ -776,9 +776,11 @@ _update_index_v2() {
       die "Could not back up $(_user_registry_file) before refreshing the pin."
     fi
   fi
-  old_url="${exact:-$base_old}"
-  if [[ -n "$old_url" && "$old_url" != https://releases.nixos.org/* && "$old_url" != https://channels.nixos.org/* ]]; then
-    warn "replacing the existing '${NIXPM_NIXPKGS}' pin (${old_url}) with the channel snapshot."
+  if [[ -n "$exact" && "$exact" != https://releases.nixos.org/* && "$exact" != https://channels.nixos.org/* ]]; then
+    warn "replacing the existing '${NIXPM_NIXPKGS}' pin (${exact}) with the channel snapshot."
+  fi
+  if [[ "$NIXPM_NIXPKGS" != nixpkgs && -n "$base_old" && "$base_old" != https://releases.nixos.org/* && "$base_old" != https://channels.nixos.org/* ]]; then
+    warn "replacing the existing 'nixpkgs' pin (${base_old}) with the channel snapshot."
   fi
   if [[ -n "$exact" ]] && ! _nix_x registry remove "$NIXPM_NIXPKGS" >/dev/null 2>&1; then
     err "Could not clear the existing '${NIXPM_NIXPKGS}' pin — refusing to run a pin that would silently keep it."
@@ -819,7 +821,11 @@ _update_index_v2() {
   # cmd_upgrade's "continuing with the existing snapshot" still reads a pin.
   if [[ -n "$backup" ]]; then
     if _restore_registry "$backup"; then
-      err "nix registry pin '${NIXPM_NIXPKGS}' failed; the previous pin was restored."
+      if [[ -n "$exact" || -n "$base_old" ]]; then
+        err "nix registry pin '${NIXPM_NIXPKGS}' failed; the previous pin was restored."
+      else
+        err "nix registry pin '${NIXPM_NIXPKGS}' failed; the registry file was restored (no pin was written)."
+      fi
     else
       err "nix registry pin '${NIXPM_NIXPKGS}' failed; the registry could not be restored (the backup is named above)."
     fi

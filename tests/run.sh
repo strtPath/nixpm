@@ -50,6 +50,15 @@ if [[ -n "\${NIXPM_TEST_PLIST_FAIL:-}" && "\$*" == *"profile list --json"* ]]; t
 fi
 if [[ -n "\${NIXPM_TEST_PLIST:-}" && "\$*" == *"profile list --json"* ]]; then cat "\$NIXPM_TEST_PLIST"; exit 0; fi
 if [[ "\$*" == *"--version"* && -n "\${NIXPM_TEST_NIX_VERSION:-}" ]]; then echo "nix (Nix) \$NIXPM_TEST_NIX_VERSION"; exit 0; fi
+if [[ -n "\${NIXPM_TEST_REGISTRY_LIST_FAIL_ON:-}" && "\$*" == *"registry list"* ]]; then
+  c="\${NIXPM_TEST_REGISTRY_LIST_COUNT:-$TMP/reglist.count}"
+  n=0; [[ -f "\$c" ]] && n="\$(cat "\$c")"
+  n=\$((n + 1)); printf '%s\\n' "\$n" > "\$c"
+  if [[ "\$n" -eq "\$NIXPM_TEST_REGISTRY_LIST_FAIL_ON" ]]; then
+    echo "error: simulated registry read failure" >&2
+    exit 1
+  fi
+fi
 if [[ -n "\${NIXPM_TEST_REGISTRY:-}" && "\$*" == *"registry list"* ]]; then cat "\$NIXPM_TEST_REGISTRY"; exit 0; fi
 if [[ -n "\${NIXPM_TEST_REGISTRY_LIST_FAIL:-}" && "\$*" == *"registry list"* ]]; then
   echo "error: simulated registry read failure" >&2
@@ -88,6 +97,10 @@ if [[ "\$*" == *"registry remove"* && -n "\${NIXPM_TEST_PIN_FAIL:-}" ]]; then rm
 if [[ "\$*" == *"registry remove"* ]]; then
   [[ -n "\${NIXPM_TEST_REMOVE_CLOBBER:-}" ]] && printf 'MUTATED BY NIX\\n' > "\${XDG_CONFIG_HOME:-\$HOME/.config}/nix/registry.json"
   if [[ -n "\${NIXPM_TEST_REMOVE_FAIL_BASE:-}" && "\${*: -2}" == "remove nixpkgs" ]]; then
+    echo "error: simulated remove failure" >&2
+    exit 1
+  fi
+  if [[ -n "\${NIXPM_TEST_REMOVE_FAIL_EXACT:-}" && "\${*: -2}" != "remove nixpkgs" ]]; then
     echo "error: simulated remove failure" >&2
     exit 1
   fi
@@ -788,6 +801,104 @@ ck "$rc" 1 "retry-path failure rc=1"
 printf '%s' "$r" | grep -q 'even after removing the stale entry' && ck ok ok "retry-path failure reports the dead end" || ck "$r" "msg" "retry failure message"
 ck "$(cat "$H/.config/nix/registry.json")" "$(cat "$TMP/reg-before")" "retry-path failure restores the registry"
 rm -f "$H/.config/nix/registry.json"
+
+# Issue #28 R2: per-entry replacement warnings. Warn once for each cleared
+# entry, naming that entry's own ref and URL; channel snapshots are silent.
+printf 'user   flake:nixpkgs https://example.test/fork-base.tar.zst\nuser   flake:nixpkgs/nixos-24.05 https://example.test/fork-branch.tar.zst\n' > "$TMP/reg-fork"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-fork" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: fork exact+base pins update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 2 "R2: exact+base fork pins emit exactly 2 warnings"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs/nixos-24.05' pin (https://example.test/fork-branch.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: exact warn names the branch ref and its url" || ck "$r" "exact-warn" "R2 exact warn line"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs' pin (https://example.test/fork-base.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: base warn names nixpkgs and its url" || ck "$r" "base-warn" "R2 base warn line"
+
+# Default ref with a fork pin: one warning, never an extra base pair.
+printf 'user   flake:nixpkgs https://example.test/fork-base.tar.zst\n' > "$TMP/reg-fork-default"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg-fork-default" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: default ref fork pin update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 1 "R2: default ref + fork pin emits exactly 1 warning"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs' pin (https://example.test/fork-base.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: default-ref warn names nixpkgs and its url" || ck "$r" "default-warn" "R2 default warn line"
+
+# Channel URLs are excluded in both slots; cross the two prefixes so each
+# exclusion condition is exercised in the exact and the base position (MED-1).
+printf 'user   flake:nixpkgs/nixos-24.05 https://releases.nixos.org/branch.tar.zst\nuser   flake:nixpkgs https://channels.nixos.org/base.tar.zst\n' > "$TMP/reg-chan1"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-chan1" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: channel urls (exact=releases, base=channels) update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 0 "R2: exact=releases base=channels emit 0 warnings"
+printf 'user   flake:nixpkgs/nixos-24.05 https://channels.nixos.org/branch.tar.zst\nuser   flake:nixpkgs https://releases.nixos.org/base.tar.zst\n' > "$TMP/reg-chan2"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-chan2" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: channel urls (exact=channels, base=releases) update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 0 "R2: exact=channels base=releases emit 0 warnings"
+
+# Branch ref with an exact entry only: the single cleared entry warns once.
+printf 'user   flake:nixpkgs/nixos-24.05 https://example.test/exact-only.tar.zst\n' > "$TMP/reg-exact-only"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-exact-only" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: exact-only branch pin update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 1 "R2: exact-only branch pin emits exactly 1 warning"
+printf '%s\n' "$r" | grep -qxF "=> replacing the existing 'nixpkgs/nixos-24.05' pin (https://example.test/exact-only.tar.zst) with the channel snapshot." \
+  && ck ok ok "R2: exact-only warn names the branch ref and its url" || ck "$r" "exact-only-warn" "R2 exact-only warn line"
+
+# No entries at all: nothing replaced, no warning.
+: > "$TMP/reg-empty"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-empty" run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 0 "R2: empty registry update rc=0"
+ck "$(printf '%s\n' "$r" | grep -c '^=> replacing the existing')" 0 "R2: no entries emit 0 warnings"
+
+# Issue #28 R3: the restore message says whether a pin actually existed.
+mkdir -p "$H/.config/nix"
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-empty" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "R3: no-entry hard-fail rc=1"
+printf '%s\n' "$r" | grep -qxF "==> nix registry pin 'nixpkgs/nixos-24.05' failed; the registry file was restored (no pin was written)." \
+  && ck ok ok "R3: no-entry failure says the registry file was restored (no pin written)" || ck "$r" "no-pin-msg" "R3 no-pin wording"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "R3: no-entry failure restored the registry file"
+
+printf 'user   flake:nixpkgs/nixos-24.05 https://releases.nixos.org/branch.tar.zst\n' > "$TMP/reg-exact"
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-exact" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "R3: exact-entry hard-fail rc=1"
+printf '%s\n' "$r" | grep -qxF "==> nix registry pin 'nixpkgs/nixos-24.05' failed; the previous pin was restored." \
+  && ck ok ok "R3: exact-entry failure says the previous pin was restored" || ck "$r" "prev-msg" "R3 exact previous-pin wording"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "R3: exact-entry failure restored the registry file"
+
+printf 'user   flake:nixpkgs https://releases.nixos.org/base.tar.zst\n' > "$TMP/reg-base-only"
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-base-only" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "R3: base-only-entry hard-fail rc=1"
+printf '%s\n' "$r" | grep -qxF "==> nix registry pin 'nixpkgs/nixos-24.05' failed; the previous pin was restored." \
+  && ck ok ok "R3: base-only entry failure says the previous pin was restored" || ck "$r" "base-prev-msg" "R3 base-only previous-pin wording"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "R3: base-only failure restored the registry file"
+
+# Issue #28 R4 T1: failed exact clear restores the original file and never pins.
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-exact" NIXPM_TEST_REMOVE_FAIL_EXACT=1 NIXPM_TEST_REMOVE_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "T1: branch ref + exact remove failure rc=1"
+printf '%s\n' "$r" | grep -q "Could not clear the existing 'nixpkgs/nixos-24.05' pin" \
+  && ck ok ok "T1: failed exact clear names the entry" || ck "$r" "clear-msg" "T1 clear failure message"
+grep -q 'registry pin' "$TMP/log" && ck "$(cat "$TMP/log")" "no-pin" "T1 pin called after failed clear" || ck ok ok "T1: no pin call after failed exact clear"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T1: registry file restored to the original (clobber gone)"
+
+# Issue #28 R4 T2: a registry with no entry for the ref is still backed up and
+# restored when the pin clobbers it and fails (unconditional backup).
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_REGISTRY="$TMP/reg-empty" NIXPM_TEST_PIN_HARD_FAIL=1 NIXPM_TEST_PIN_CLOBBER=1 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "T2: no-entry clobbering pin failure rc=1"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T2: registry file without an entry comes back after clobber"
+
+# Issue #28 R4 T3: exact registry read succeeds, base read fails (2nd call).
+printf 'ORIGINAL\n' > "$H/.config/nix/registry.json"
+rm -f "$TMP/reglist.count"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_NIXPKGS=nixpkgs/nixos-24.05 NIXPM_TEST_REGISTRY="$TMP/reg-base-only" NIXPM_TEST_REGISTRY_LIST_FAIL_ON=2 run "$V2P" update 2>&1)"; rc=$?
+ck "$rc" 1 "T3: base registry read failure rc=1"
+printf '%s\n' "$r" | grep -qF "Could not read the flake registry ('nix registry list' failed); refusing to pin blind." \
+  && ck ok ok "T3: base read failure names the refusal" || ck "$r" "read-msg" "T3 read failure message"
+ck "$(grep -c 'registry list' "$TMP/log")" 2 "T3: exact read succeeded and base read was the 2nd registry list call"
+grep -q 'registry pin' "$TMP/log" && ck "$(cat "$TMP/log")" "no-pin" "T3 pin called after failed base read" || ck ok ok "T3: no pin call after failed base read"
+ck "$(cat "$H/.config/nix/registry.json")" "ORIGINAL" "T3: registry file unchanged after failed read"
 
 ln -sf "$TMP/v2store/xyz-profile" "$VP/channels-1-link"
 r="$(NIXPM_PROFILE_DIR="$VP" run "$V2P" generations 2>&1)"; rc=$?
