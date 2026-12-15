@@ -1886,7 +1886,11 @@ main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help)    cmd_help; exit 0 ;;
-      -V|--version) cmd_version; exit 0 ;;
+      -V|--version)
+        if (( $# > 1 )); then
+          die "Usage: nixpm version — prints the nixpm version; it takes no arguments."
+        fi
+        cmd_version; exit 0 ;;
       --no-restart) NIXPM_RESTART_MENU="false"; shift ;;
       --) shift; break ;;
       -*) die "Unknown flag: $1" ;;
@@ -1934,6 +1938,22 @@ main() {
       args+=("$a")
     fi
   done
+
+  # No-arg verbs must refuse stray positionals before the nix preflight
+  # or any nix call: 'nixpm list hello' answering with the full list
+  # reads as if the filter matched everything.
+  local noarg=""
+  case "$fn" in
+    cmd_list)              noarg="list — shows installed packages" ;;
+    cmd_list_derivations)  noarg="list-derivations — shows profile derivations" ;;
+    cmd_apps)              noarg="apps — shows installed apps with launchers" ;;
+    cmd_restart_menu)      noarg="restart-menu — reloads the desktop menu" ;;
+    cmd_generations)       noarg="generations — lists profile generations" ;;
+    cmd_version)           noarg="version — prints the nixpm version" ;;
+  esac
+  if [[ -n "$noarg" ]] && (( ${#args[@]} > 0 )); then
+    die "Usage: nixpm ${noarg}; it takes no arguments."
+  fi
 
   # Nix preflight: help/version work everywhere, even on a machine that has
   # no nix yet (R1 — this is the stranger's first command). Everything else
