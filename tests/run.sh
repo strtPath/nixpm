@@ -1337,6 +1337,113 @@ ck "$rc" 0 "v2 update --no-restart: rc=0 (flag stripped)"
 r="$(NIXPM_PROFILE_DIR="$VP1" run "$V2P" update --no-restart </dev/null 2>&1)"; rc=$?
 ck "$rc" 0 "v1 update --no-restart: rc=0 (flag stripped)"
 
+step "issue #39: no-arg verbs refuse stray positionals (R1)"
+LIT39_LIST="==> Usage: nixpm list — shows installed packages; it takes no arguments."
+LIT39_LD="==> Usage: nixpm list-derivations — shows profile derivations; it takes no arguments."
+LIT39_APPS="==> Usage: nixpm apps — shows installed apps with launchers; it takes no arguments."
+LIT39_MENU="==> Usage: nixpm restart-menu — reloads the desktop menu; it takes no arguments."
+LIT39_GENS="==> Usage: nixpm generations — lists profile generations; it takes no arguments."
+LIT39_VER="==> Usage: nixpm version — prints the nixpm version; it takes no arguments."
+
+# Every no-arg verb and alias WITH a stray positional: rc 1, the literal
+# usage line on stderr, nothing on stdout, and ZERO nix calls. Bare
+# --version/-V carry no positional and stay rc 0 (pinned below).
+noarg_refuse(){
+  local label="$1" lit="$2"; shift 2
+  local r rc
+  : > "$TMP/log"
+  r="$(run "$V2P" "$@" foo 2>"$TMP/e39")"; rc=$?
+  ck "$rc" 1 "$label + stray positional: rc=1"
+  [[ -z "$r" ]] && ck empty empty "$label refusal: stdout is empty" || ck "$r" empty "$label refusal stdout"
+  grep -qxF "$lit" "$TMP/e39" && ck ok ok "$label refusal: exact literal on stderr" || ck "$(cat "$TMP/e39")" "$lit" "$label refusal literal"
+  [[ ! -s "$TMP/log" ]] && ck ok ok "$label refusal: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "$label refusal log"
+}
+noarg_refuse list              "$LIT39_LIST" list
+noarg_refuse ls                "$LIT39_LIST" ls
+noarg_refuse Q                 "$LIT39_LIST" Q
+noarg_refuse list-derivations  "$LIT39_LD"   list-derivations
+noarg_refuse ld                "$LIT39_LD"   ld
+noarg_refuse apps              "$LIT39_APPS" apps
+noarg_refuse restart-menu      "$LIT39_MENU" restart-menu
+noarg_refuse refresh           "$LIT39_MENU" refresh
+noarg_refuse generations       "$LIT39_GENS" generations
+noarg_refuse gens              "$LIT39_GENS" gens
+noarg_refuse version           "$LIT39_VER"  version
+noarg_refuse --version         "$LIT39_VER"  --version
+noarg_refuse -V                "$LIT39_VER"  -V
+
+# version spellings with a stray positional print the usage, not the version.
+for v in version --version -V; do
+  r="$(run "$V2P" "$v" foo 2>&1)"; rc=$?
+  ck "$rc" 1 "$v foo: rc=1"
+  printf '%s\n' "$r" | grep -qxF "$LIT39_VER" \
+    && ck ok ok "$v foo: prints the usage literal" || ck "$r" "$LIT39_VER" "$v foo usage"
+  printf '%s\n' "$r" | grep -q "nixpm $srcver" \
+    && ck "$r" "no-version" "$v foo printed the version line" || ck ok ok "$v foo: version line not printed"
+done
+
+# bare -V control (bare --version is pinned in the preflight step above).
+r="$(run "$NONIXPATH" -V 2>&1)"; rc=$?
+ck "$rc|$r" "0|nixpm $srcver" "bare -V (no stray positional): rc=0 and prints the version (D7)"
+
+# --no-restart is stripped before the guard; the positional after it still refuses.
+r="$(run "$V2P" list --no-restart 2>&1)"; rc=$?
+ck "$rc" 0 "list --no-restart: rc=0 (flag stripped before the guard)"
+: > "$TMP/log"
+r="$(run "$V2P" list --no-restart foo 2>"$TMP/e39")"; rc=$?
+ck "$rc" 1 "list --no-restart foo: rc=1"
+grep -qxF "$LIT39_LIST" "$TMP/e39" && ck ok ok "list --no-restart foo: exact literal" || ck "$(cat "$TMP/e39")" "$LIT39_LIST" "no-restart refusal literal"
+[[ ! -s "$TMP/log" ]] && ck ok ok "list --no-restart foo: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "no-restart refusal log"
+
+# canonical version --no-restart passes: stripping precedes the guard (D7).
+r="$(run "$V2P" version --no-restart 2>&1)"; rc=$?
+ck "$rc|$r" "0|nixpm $srcver" "version --no-restart: rc=0 and prints the version (D7)"
+
+# empty-string positional still counts (${#args[@]} > 0).
+: > "$TMP/log"
+r="$(run "$V2P" list '' 2>"$TMP/e39")"; rc=$?
+ck "$rc" 1 "list '': rc=1 (empty-string positional counts)"
+grep -qxF "$LIT39_LIST" "$TMP/e39" && ck ok ok "list '': exact literal" || ck "$(cat "$TMP/e39")" "$LIT39_LIST" "empty-arg literal"
+[[ ! -s "$TMP/log" ]] && ck ok ok "list '': ZERO nix calls" || ck "$(cat "$TMP/log")" empty "empty-arg log"
+
+# help stays unguarded (D2).
+r="$(run "$V2P" help foo 2>&1)"; rc=$?
+ck "$rc" 0 "help foo: rc=0 (control, D2)"
+
+# Guard beats the nix preflight: no nix on PATH still reports the usage.
+r="$(run "$NONIXPATH" list hello 2>&1)"; rc=$?
+ck "$rc" 1 "list hello with no nix on PATH: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT39_LIST" \
+  && ck ok ok "no-nix list hello: exact usage literal" || ck "$r" "$LIT39_LIST" "no-nix usage"
+printf '%s' "$r" | grep -q 'not installed' \
+  && ck "$r" "nix-error" "no-nix list hello reported Nix is not installed" || ck ok ok "no-nix list hello: usage, not 'Nix is not installed'"
+
+# Same with no profile link present, and the shim log stays empty.
+mkdir -p "$TMP/noprof39"
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$TMP/noprof39" run "$V2P" list hello 2>&1)"; rc=$?
+ck "$rc" 1 "list hello with no profile link: rc=1"
+printf '%s\n' "$r" | grep -qxF "$LIT39_LIST" \
+  && ck ok ok "no-profile list hello: exact usage literal" || ck "$r" "$LIT39_LIST" "no-profile usage"
+[[ ! -s "$TMP/log" ]] && ck ok ok "no-profile list hello: ZERO nix calls" || ck "$(cat "$TMP/log")" empty "no-profile log"
+
+# Verbs that take arguments still reach their own paths.
+r="$(run "$V2P" prune 3 </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "prune 3: rc=1 from prune's own empty-profile path"
+printf '%s' "$r" | grep -q 'No user-environment generations found' \
+  && ck ok ok "prune 3 still reaches cmd_prune" || ck "$r" "prune-path" "prune control"
+printf '%s' "$r" | grep -q 'takes no arguments' \
+  && ck "$r" "guard-hit" "prune 3 was refused by the no-arg guard" || ck ok ok "prune 3: guard did not intercept"
+: > "$TMP/log"
+r="$(run "$V2P" search --rebuild q </dev/null 2>&1)"; rc=$?
+ck "$rc" 1 "search --rebuild q: rc=1 from the normal no-match path"
+printf '%s' "$r" | grep -q "Searching nixpkgs for 'q'" \
+  && ck ok ok "search --rebuild q reaches cmd_search" || ck "$r" "search-path" "search control"
+printf '%s' "$r" | grep -q "No packages in 'nixpkgs' match 'q'" \
+  && ck ok ok "search --rebuild q: normal no-match message" || ck "$r" "no-match" "search no-match"
+grep -q 'search' "$TMP/log" \
+  && ck ok ok "search --rebuild q made a nix search call (normal path)" || ck "$(cat "$TMP/log")" "search-call" "search control log"
+
 cat > "$TMP/shim/nix-env" <<EOF
 #!/bin/bash
 exit 3
