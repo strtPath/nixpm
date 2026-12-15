@@ -10,7 +10,7 @@ A tiny, friendly package-manager wrapper around [Nix](https://nixos.org/). Inspi
 - **`info`** — one-line metadata (description, homepage, license, main program)
 - **`upgrade`** — refreshes the package index first, then upgrades everything (like `pacman -Syu`)
 - **`apps`** — see which installed Nix packages ship `.desktop` files
-- **`update` upgrade preview** — after refreshing channels, optionally shows exactly which installed packages can be upgraded (via `nix-env -u --dry-run`, so it uses nix's own version logic)
+- **`update` upgrade preview** — after refreshing channels, optionally shows exactly which installed packages can be upgraded using each backend's own dry run — on v2 `nix profile upgrade --all --dry-run`, on v1 `nix-env -u --dry-run` — so it uses nix's own version logic
 - **`generations`/`prune`** — inspect profile generations and how much disk each pins; prune old ones and GC
 - **Auto desktop reload** — detects Omarchy, Hyprland, Sway, or KDE Plasma and reloads the launcher/menu after install/remove
 - **Pure Bash** — no Python, no compiled code, one small script
@@ -176,7 +176,8 @@ exec systemctl --user set-environment PATH=$nix_bindir:$PATH
 Create `~/.config/nixpm/config` (bash-sourced, optional):
 
 ```bash
-# Which nixpkgs attribute path to use
+# Which nixpkgs to use: on v1 an attribute path or channel name,
+# on v2 an indirect flake ref (`nixpkgs` or `nixpkgs/<branch>`)
 NIXPM_NIXPKGS="nixpkgs"
 
 # Auto-reload desktop session after install/remove/upgrade
