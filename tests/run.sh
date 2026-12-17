@@ -12,7 +12,10 @@ pass=0; fail=0
 TALLY="$TMP/tally"; : > "$TALLY"   # file-backed: subshells can't bump parent vars
 step(){ echo "===== $1 ====="; }
 ck(){ if [[ "$1" == "$2" ]]; then echo "  PASS: $3"; echo p >> "$TALLY"
-      else echo "  FAIL: $3 — got [$1] want [$2]"; echo f >> "$TALLY"; fi }
+      else echo "  FAIL: $3 — got [$1] want [$2]"; echo f >> "$TALLY"; fi; }
+ckf(){ if cmp -s "$1" "$2"; then echo "  PASS: $3"; echo p >> "$TALLY"
+      else echo "  FAIL: $3 — file mismatch"; echo "    got:"; sed 's/^/      /' "$1"
+           echo "    want:"; sed 's/^/      /' "$2"; echo f >> "$TALLY"; fi; }
 
 NIXPM="$REPO/bin/nixpm"
 H="$TMP/home"; mkdir -p "$H"
@@ -22,7 +25,7 @@ export XDG_STATE_HOME="$H/.local/state" XDG_DATA_HOME="$H/.local/share"
 export NIXPM_SEARCH_CACHE_DIR="$H/.cache/nixpm"
 # The unfree knob must start from a known state no matter what the host
 # shell exports; each fixture below opts in explicitly.
-unset NIXPM_ALLOW_UNFREE NIXPKGS_ALLOW_UNFREE
+unset NIXPM_ALLOW_UNFREE NIXPKGS_ALLOW_UNFREE NIXPM_UPGRADE_TICK_SECS
 export NIXPM_MEMINFO_FILE="$TMP/mi" NIXPM_CGROUP_FILE="$TMP/none"
 printf 'MemTotal:        8000000 kB\n' > "$TMP/mi"
 printf 'MemTotal:        3000000 kB\n' > "$TMP/mi_small"
@@ -109,6 +112,10 @@ if [[ "\$*" == *"registry remove"* ]]; then
   fi
 fi
 if [[ "\$*" == *"profile upgrade"* ]]; then
+  slp="\${NIXPM_TEST_UPGRADE_SLEEP:-0}"
+  case "\$slp" in ''|*[!0-9]*) slp=0 ;; esac
+  if [[ "\$slp" != 0 ]]; then sleep "\$slp"; fi
+  if [[ -n "\${NIXPM_TEST_UPGRADE_STDOUT:-}" ]]; then echo "\$NIXPM_TEST_UPGRADE_STDOUT"; fi
   if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL:-}" ]]; then
     if [[ -n "\${NIXPM_TEST_UPGRADE_FAIL_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_FAIL_OUT" >&2; else echo "error: upgrade dry run exploded" >&2; fi
     exit "\$NIXPM_TEST_UPGRADE_FAIL"
@@ -338,6 +345,29 @@ sed '$d' "$NIXPM" > "$TMP/helpers"
   printf '%s\n' '{"version":3,"elements":{"a":{"active":true,"priority":5,"storePaths":["/nix/store/xxxastorehash000000000-a-1.0"]},"c":{"active":true,"priority":5,"storePaths":["/nix/store/zzzcstorehash000000000-c-1.1"]},"b":{"active":true,"attrPath":"legacyPackages.x86_64-linux.b","originalUrl":"flake:nixpkgs","outputs":null,"priority":5,"storePaths":["/nix/store/yyybstorehash000000000-b-2.0"],"url":"https://example/nixexprs.tar.zst"}}}' > "$TMP/up.v3mix"
   out="$(NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.v3mix" NIXPM_MIN_INDEX_MEM_MB=0 PATH="$TMP/shim:$NONIXPATH" _v2_path_element_count)"
   ck "$out" 2 "schema v3: the two elements without originalUrl count as non-flake (fails if the predicate is inverted)"
+
+  step "upgrade progress R4: preview stays summary-only (no live/ticker)"
+  cat > "$TMP/up.livefam" <<'NIXERR'
+unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache...
+upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'
+these 3 derivations will be built:
+  /nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0
+these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
+  /nix/store/k4bzskch1ps0vms9xvnr28rb31rv8kn9-builder.pl
+building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'...
+NIXERR
+  NIXPM_BACKEND=v2 NIXPM_PROFILE_DIR="$TMP/upv2" NIXPM_TEST_PLIST="$TMP/up.clean" NIXPM_MIN_INDEX_MEM_MB=0 \
+    NIXPM_TEST_UPGRADE_OUT="$TMP/up.livefam" NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1 \
+    PATH="$TMP/shim:$NONIXPATH" _preview_updates_v2 >"$TMP/prevq.out" 2>"$TMP/prevq.err"; rc=$?
+  ck "$rc" 0 "preview with live-family fixture: rc=0"
+  grep -q 'hello: old -> new' "$TMP/prevq.out" \
+    && ck ok ok "preview renders the summary (positive control)" || ck "$(cat "$TMP/prevq.out")" "summary" "preview summary"
+  if grep -qE '^  (Upgrading|Building|Fetching|fetched|building) ' "$TMP/prevq.out" "$TMP/prevq.err" \
+     || grep -q 'upgrading\.\.\.' "$TMP/prevq.out" "$TMP/prevq.err"; then
+    ck "$(cat "$TMP/prevq.out" "$TMP/prevq.err")" "none" "preview streams zero live-family and ticker lines"
+  else
+    ck ok ok "preview streams zero live-family and ticker lines"
+  fi
 
   step "issue #36: no-jq guards in the sourced helpers"
   # Every v2 verb calls _require_jq in the main shell; _profile_list_json
@@ -1056,6 +1086,507 @@ ck "$rc" 0 "upgrade-all tru: rc=0"
 ck "$(printf '%s\n' "$r" | grep -c 'NIXPM_ALLOW_UNFREE=tru not recognised; treating as off')" 1 \
   "upgrade-all tru: one visible warning (N1: was swallowed by the captured stderr)"
 ck "$(grep -c -- '--impure' "$TMP/log")" 0 "upgrade-all tru: no --impure in any nix call"
+
+# ===== upgrade progress (card rev 3) =====
+# Real-shape fixtures: 32-char base32 store hashes (24-char prefix + 8 digits),
+# unique copying paths, real warning wordings, distinct building hashes.
+up_copies(){ # $1 count, $2 start index (default 1)
+  local n="$1" i="${2:-1}" end
+  end=$((i + n - 1))
+  while (( i <= end )); do
+    printf "copying path '/nix/store/k4bzskch1ps0vms9xvnr28rb%08d-pkg%04d' from 'https://cache.nixos.org'...\n" "$i" "$i"
+    i=$((i + 1))
+  done
+}
+up_all(){ # $1 fixture; stdout/stderr -> $TMP/up.all.out / $TMP/up.all.err
+  NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 \
+    NIXPM_TEST_UPGRADE_OUT="$1" run "$V2P" upgrade >"$TMP/up.all.out" 2>"$TMP/up.all.err"
+}
+
+step "upgrade progress R1: live filtered mapping"
+printf '%s\n' "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" > "$TMP/upg.hello"
+printf 'hello 1.0.0 2.0.0\n' > "$TMP/upg.vers.hello"
+NIXPM_TEST_VERSIONS="$TMP/upg.vers.hello" up_all "$TMP/upg.hello"; rc=$?
+ck "$rc" 0 "live hello: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Upgrading hello...\n') "live hello: stderr is exactly the mapped Upgrading line"
+grep -q '==> Upgrades applied:' "$TMP/up.all.out" && grep -q '  hello: 1.0.0 -> 2.0.0' "$TMP/up.all.out" \
+  && ck ok ok "live hello: stdout summary row unchanged" || ck "$(cat "$TMP/up.all.out")" "summary" "live hello summary"
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 \
+  NIXPM_TEST_UPGRADE_OUT="$TMP/upg.hello" NIXPM_TEST_VERSIONS="$TMP/upg.vers.hello" \
+  run "$V2P" upgrade >"$TMP/upg.comb" 2>&1
+awk '/  Upgrading hello\.\.\./{u=NR} /==> Upgrades applied:/{a=NR} END{exit !(u && a && u<a)}' "$TMP/upg.comb" \
+  && ck ok ok "live hello: Upgrading line precedes the stdout summary (combined capture)" \
+  || ck "$(cat "$TMP/upg.comb")" "order" "live hello order"
+
+printf '%s\n' "upgrading 'legacyPackages.x86_64-linux.kdePackages.filelight' from flake 'https://example/old' to 'https://example/new'" > "$TMP/upg.dot"
+up_all "$TMP/upg.dot"; rc=$?
+ck "$rc" 0 "multi-dot attrPath: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Upgrading filelight...\n') "multi-dot attrPath displays the last segment (filelight)"
+
+printf '%s\n' "upgrading 'legacyPackages.x86_64-linux.hello' from 'https://example/old' to 'https://example/new'" > "$TMP/upg.nonflake"
+up_all "$TMP/upg.nonflake"; rc=$?
+ck "$rc" 0 "non-flake upgrading: rc=0"
+ck "$(wc -c < "$TMP/up.all.err" | tr -d ' ')" 0 "non-flake upgrading: no live Upgrading line (stderr empty)"
+grep -q 'hello: old -> new' "$TMP/up.all.out" \
+  && ck ok ok "non-flake upgrading: existing summary still renders it" || ck "$(cat "$TMP/up.all.out")" "summary" "non-flake summary"
+
+{
+  echo " upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'"
+  echo "_these 2 derivations will be built:"
+  echo " these 1 paths will be fetched (0 bytes download, 0 bytes unpacked):"
+  echo "these  paths will be fetched (0 bytes download, 0 bytes unpacked):"
+  echo "these 4 paths will be fetched (0 bytes download, 0 bytes unpacked): extra"
+  echo "these 9 derivations will be built: extra"
+  echo " building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'..."
+  echo "building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'... extra"
+  echo "these 100 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 99 1
+  echo " copying path '/nix/store/k4bzskch1ps0vms9xvnr28rb99999999-decoy' from 'https://cache.nixos.org'..."
+} > "$TMP/upg.decoys"
+up_all "$TMP/upg.decoys"; rc=$?
+ck "$rc" 0 "leading-whitespace/prefix decoys: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Fetching 100 path(s) (1.0 MiB download, 2.0 MiB unpacked)...\n') \
+  "leading-whitespace/prefix decoys are all suppressed live (including copying-at-boundary decoy)"
+
+{
+  echo "these 3 derivations will be built:"
+  echo "  /nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0"
+  echo "  /nix/store/k4bzskch1ps0vms9xvnr28rb31rv8kn9-builder.pl"
+  echo "  /nix/store/ffrfd4zdglbz0zwrrsp73qx7yxghznad-python3-3.14.10-env"
+  echo "these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  echo "  /nix/store/k4bzskch1ps0vms9xvnr28rb00000001-listed-fetch-a"
+  echo "  /nix/store/k4bzskch1ps0vms9xvnr28rb00000002-listed-fetch-b"
+  echo "building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'..."
+  echo "building '/nix/store/k4bzskch1ps0vms9xvnr28rb31rv8kn9-builder.pl.drv'..."
+  echo "building '/nix/store/ffrfd4zdglbz0zwrrsp73qx7yxghznad-python3-3.14.10-env.drv'..."
+  up_copies 99 1
+  echo "  /nix/store/k4bzskch1ps0vms9xvnr28rb00000003-listed-interleave"
+  up_copies 151 100
+} > "$TMP/upg.phase"
+cat > "$TMP/upg.phase.expected" <<'EOF'
+  Building 3 derivation(s)...
+  Fetching 250 path(s) (1.0 MiB download, 2.0 MiB unpacked)...
+  building foo-1.0
+  building builder.pl
+  building python3-3.14.10-env
+  fetched 100/250 paths...
+  fetched 200/250 paths...
+  fetched 250/250 paths...
+EOF
+up_all "$TMP/upg.phase"; rc=$?
+ck "$rc" 0 "phase/building fixture: rc=0"
+ckf "$TMP/up.all.err" "$TMP/upg.phase.expected" "phase/building fixture maps exactly 8 live lines"
+grep -q 'copying path' "$TMP/up.all.err" && ck leak miss "raw copying line leaked live" || ck ok ok "no raw copying line appears live"
+grep -q '/nix/store/' "$TMP/up.all.err" && ck leak miss "listed store path leaked live" || ck ok ok "no listed path line appears live"
+grep -q 'listed' "$TMP/up.all.err" && ck leak miss "listed marker leaked live" || ck ok ok "interleaved listed line was suppressed"
+
+{
+  echo "these 100 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  echo "  /nix/store/k4bzskch1ps0vms9xvnr28rb00000004-listed-only"
+  up_copies 99 1
+} > "$TMP/upg.boundary"
+up_all "$TMP/upg.boundary"; rc=$?
+ck "$rc" 0 "listed-path boundary fixture: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Fetching 100 path(s) (1.0 MiB download, 2.0 MiB unpacked)...\n') \
+  "listed-path boundary: the listed store line is not counted as a copying line (no fetched 100/100)"
+grep -q 'fetched 100/100' "$TMP/up.all.err" && ck leak miss "listed-miscount emitted fetched 100/100" || ck ok ok "no fetched 100/100 from 99 copies + 1 listed line"
+
+printf '%s\n' "these 2 paths will be fetched (1.0 GiB download (compressed), 2.0 GiB unpacked):" > "$TMP/upg.detail"
+up_all "$TMP/upg.detail"; rc=$?
+ck "$rc" 0 "fetch detail with inner paren: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Fetching 2 path(s) (1.0 GiB download (compressed), 2.0 GiB unpacked)...\n') \
+  "fetch detail containing ')' is kept verbatim through the final '):'"
+
+printf '%s\n' "these 1 derivations will be built:" > "$TMP/upg.one"
+up_all "$TMP/upg.one"; rc=$?
+ck "$rc" 0 "N=1 derivations header: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Building 1 derivation(s)...\n') "N=1 derivations prints literal '(s)'"
+
+step "upgrade progress R1: milestone edge sequences"
+{
+  echo "these 37 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 37 1
+} > "$TMP/upg.m37"
+up_all "$TMP/upg.m37"; rc=$?
+ck "$rc" 0 "milestone N=37: rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 37 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 37/37 paths...') "milestone N=37 prints only the final 37/37 line"
+
+{
+  echo "these 100 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 100 1
+} > "$TMP/upg.m100"
+up_all "$TMP/upg.m100"; rc=$?
+ck "$rc" 0 "milestone N=100: rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 100 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 100/100 paths...') "milestone N=100 prints fetched 100/100 exactly once"
+
+{
+  echo "these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 305 1
+} > "$TMP/upg.m250"
+up_all "$TMP/upg.m250"; rc=$?
+ck "$rc" 0 "milestone N=250 + 305 copies: rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 250 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 100/250 paths...' \
+  '  fetched 200/250 paths...' \
+  '  fetched 250/250 paths...') "milestone N=250 overrun guard: 305 copies emit no fetched 300/250"
+grep -q '300/250' "$TMP/up.all.err" && ck leak miss "overrun printed fetched 300/250" || ck ok ok "no overrun milestone above N"
+
+{
+  echo "these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 150 1
+  echo "these 500 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 350 151
+} > "$TMP/upg.multi"
+cat > "$TMP/upg.multi.expected" <<'EOF'
+  Fetching 250 path(s) (1.0 MiB download, 2.0 MiB unpacked)...
+  fetched 100/250 paths...
+  Fetching 500 path(s) (1.0 MiB download, 2.0 MiB unpacked)...
+  fetched 200/500 paths...
+  fetched 300/500 paths...
+  fetched 400/500 paths...
+  fetched 500/500 paths...
+EOF
+up_all "$TMP/upg.multi"; rc=$?
+ck "$rc" 0 "multi-header N=250 then N=500: rc=0"
+ckf "$TMP/up.all.err" "$TMP/upg.multi.expected" "multi-header cumulative sequence (150 copies, header 500, 350 copies)"
+
+{
+  echo "these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 260 1
+  echo "these 100 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 10 261
+} > "$TMP/upg.falling"
+up_all "$TMP/upg.falling"; rc=$?
+ck "$rc" 0 "falling header (N <= copied): rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 250 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 100/250 paths...' \
+  '  fetched 200/250 paths...' \
+  '  fetched 250/250 paths...' \
+  '  Fetching 100 path(s) (1.0 MiB download, 2.0 MiB unpacked)...') \
+  "falling header N<=copied prints header only and never reprints a reached total"
+
+{
+  up_copies 5 1
+  echo "these 37 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 32 6
+} > "$TMP/upg.prehdr"
+up_all "$TMP/upg.prehdr"; rc=$?
+ck "$rc" 0 "copying-before-header continuation: rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 37 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 37/37 paths...') "copying before any header stays silent but keeps the cumulative count"
+
+{
+  echo "these 0 paths will be fetched (0 bytes download, 0 bytes unpacked):"
+  up_copies 120 1
+} > "$TMP/upg.zero"
+up_all "$TMP/upg.zero"; rc=$?
+ck "$rc" 0 "zero-total with copying lines: rc=0"
+ckf "$TMP/up.all.err" <(printf '  Fetching 0 path(s) (0 bytes download, 0 bytes unpacked)...\n') \
+  "zero total prints the header and never a milestone"
+
+{
+  echo "these 37 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 36 1
+  up_copies 1 1
+} > "$TMP/upg.dup"
+up_all "$TMP/upg.dup"; rc=$?
+ck "$rc" 0 "duplicate copying lines: rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 37 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 37/37 paths...') "duplicate copying line is counted, never deduplicated"
+
+{
+  echo "these 600 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):"
+  up_copies 500 1
+  echo "building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'..."
+  up_copies 100 501
+} > "$TMP/upg.order"
+up_all "$TMP/upg.order"; rc=$?
+ck "$rc" 0 "interleaved N=600: rc=0"
+ckf "$TMP/up.all.err" <(printf '%s\n' \
+  '  Fetching 600 path(s) (1.0 MiB download, 2.0 MiB unpacked)...' \
+  '  fetched 100/600 paths...' \
+  '  fetched 200/600 paths...' \
+  '  fetched 300/600 paths...' \
+  '  fetched 400/600 paths...' \
+  '  fetched 500/600 paths...' \
+  '  building foo-1.0' \
+  '  fetched 600/600 paths...') "interleaved N=600 building line sits between 500/600 and 600/600 (exact order)"
+awk '/fetched 500\/600/{a=NR} /building foo-1\.0/{b=NR} /fetched 600\/600/{c=NR} END{exit !(a && b && c && a<b && b<c)}' "$TMP/up.all.err" \
+  && ck ok ok "stream-order line numbers: 500/600 < building < 600/600" || ck "$(cat "$TMP/up.all.err")" order "N=600 line order"
+
+step "upgrade progress R1/R2: warnings, errors, stdout sentinel, quiet default"
+cat > "$TMP/upg.outwarn" <<'NIXERR'
+unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache...
+upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'
+these 1 derivations will be built:
+  /nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0
+these 2 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
+  /nix/store/k4bzskch1ps0vms9xvnr28rb31rv8kn9-builder.pl
+building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'...
+warning: Found package 'foo', but it was not added from a flake, so it can't be checked for upgrades!
+warning: Found package 'bar', but it was added from a locked flake reference so it can't be upgraded!
+warning: Found some packages but none of them could be upgraded.
+error: some transient error block that must not be live
+error detail line
+NIXERR
+cat > "$TMP/upg.outwarn.expected.err" <<'EOF'
+  Upgrading hello...
+  Building 1 derivation(s)...
+  Fetching 2 path(s) (1.0 MiB download, 2.0 MiB unpacked)...
+  building foo-1.0
+EOF
+cat > "$TMP/upg.outwarn.expected.out" <<'EOF'
+==> Upgrading all installed packages...
+==> Upgrades applied:
+  hello: old -> new
+Some Nix packages ship .desktop files. Desktop launchers need one of:
+  1) Log out and back in, or
+  2) Restart your desktop shell / panel / launcher (see README).
+EOF
+up_all "$TMP/upg.outwarn"; rc=$?
+ck "$rc" 0 "OUT warning fixture: rc=0"
+ckf "$TMP/up.all.err" "$TMP/upg.outwarn.expected.err" "OUT warning fixture: exact stderr (live-mapped only; warnings/unpacking/error suppressed)"
+ckf "$TMP/up.all.out" "$TMP/upg.outwarn.expected.out" "OUT warning fixture: exact stdout (summary intact, no error excerpt on rc=0)"
+
+cat > "$TMP/upg.fail" <<'NIXERR'
+unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache...
+upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'
+these 1 derivations will be built:
+building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'...
+these 2 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
+warning: Found package 'foo', but it was not added from a flake, so it can't be checked for upgrades!
+error: transient early failure that must not be shown
+transient detail
+error: another earlier failure also hidden
+more transient detail
+error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+final detail one
+final detail two
+NIXERR
+cat > "$TMP/upg.fail.expected.err" <<'EOF'
+  Upgrading hello...
+  Building 1 derivation(s)...
+  building foo-1.0
+  Fetching 2 path(s) (1.0 MiB download, 2.0 MiB unpacked)...
+  error: Refusing to evaluate package 'bws-2.1.0' in /nix/store/xxx-source/pkgs/by-name/bw/bws/package.nix:68 because it has an unfree license ('unfree')
+  final detail one
+  final detail two
+To manage these with nixpm, set NIXPM_ALLOW_UNFREE=true (or 1) in ~/.config/nixpm/config — see README.
+=> nix profile upgrade failed (exit 7) — no upgrades were confirmed.
+EOF
+NIXPM_TEST_UPGRADE_FAIL=7 NIXPM_TEST_UPGRADE_FAIL_OUT="$TMP/upg.fail" up_all "$TMP/upg.fail"; rc=$?
+ck "$rc" 7 "FAIL fixture: rc=nix's rc (7)"
+ckf "$TMP/up.all.err" "$TMP/upg.fail.expected.err" "FAIL fixture: exact stderr = live-mapped + last error block once + hint + warn"
+ckf "$TMP/up.all.out" <(printf '==> Upgrading all installed packages...\n') "FAIL fixture: exact stdout header only"
+ck "$(grep -c 'error: Refusing to evaluate' "$TMP/up.all.err")" 1 "FAIL fixture: last error block excerpt appears exactly once"
+grep -q 'transient early failure' "$TMP/up.all.err" && ck leak miss "earlier error block leaked" || ck ok ok "FAIL fixture: earlier error block not shown"
+grep -q '^warning:' "$TMP/up.all.err" && ck leak miss "warning line leaked live" || ck ok ok "FAIL fixture: warning lines suppressed live"
+
+printf '%s\n' "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" > "$TMP/upg.sent"
+NIXPM_TEST_UPGRADE_STDOUT=SENTINEL NIXPM_TEST_VERSIONS="$TMP/upg.vers.hello" up_all "$TMP/upg.sent"; rc=$?
+ck "$rc" 0 "stdout sentinel: rc=0"
+grep -q 'SENTINEL' "$TMP/up.all.out" && ck leak miss "nix stdout sentinel leaked to stdout" || ck ok ok "nix stdout sentinel absent from stdout"
+grep -q 'SENTINEL' "$TMP/up.all.err" && ck leak miss "nix stdout sentinel leaked to stderr" || ck ok ok "nix stdout sentinel absent from stderr"
+grep -q 'hello: 1.0.0 -> 2.0.0' "$TMP/up.all.out" && ck ok ok "stdout sentinel: summary intact" || ck "$(cat "$TMP/up.all.out")" "summary" "sentinel summary"
+
+step "upgrade progress R3/R4: heartbeat, targeted mode, orphan, default tick"
+NIXPM_TEST_UPGRADE_SLEEP=3 NIXPM_UPGRADE_TICK_SECS=1 NIXPM_TEST_VERSIONS="$TMP/upg.vers.hello" up_all "$TMP/upg.hello"; rc=$?
+ck "$rc" 0 "slow row (SLEEP=3 TICK=1): rc=0"
+awk '/  Upgrading hello\.\.\./{u=NR} /  upgrading\.\.\. 1s$/{a=NR} /  upgrading\.\.\. 2s$/{b=NR} END{exit !(u && a && b && a<b)}' "$TMP/up.all.err" \
+  && ck ok ok "slow row: ticker prints 1s then 2s on stderr in line order" \
+  || ck "$(cat "$TMP/up.all.err")" "ticker" "slow row ticker order"
+grep -q 'upgrading\.\.\.' "$TMP/up.all.out" && ck leak miss "ticker leaked to stdout" || ck ok ok "slow row: no ticker line on stdout"
+NIXPM_TEST_UPGRADE_SLEEP=3 NIXPM_UPGRADE_TICK_SECS=1 NIXPM_TEST_VERSIONS="$TMP/upg.vers.hello" \
+  NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 \
+  NIXPM_TEST_UPGRADE_OUT="$TMP/upg.hello" run "$V2P" upgrade >"$TMP/upg.slow.comb" 2>&1
+awk '/  upgrading\.\.\. 2s$/{t=NR} /==> Upgrades applied:/{s=NR} END{exit !(t && s && t<s)}' "$TMP/upg.slow.comb" \
+  && ck ok ok "slow row: ticker precedes the summary line in combined capture" \
+  || ck "$(cat "$TMP/upg.slow.comb")" "combined" "slow combined order"
+
+NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1 NIXPM_TEST_UPGRADE_FAIL=7 up_all "$TMP/upg.hello"; rc=$?
+ck "$rc" 7 "FAIL+sleep row: rc=7"
+awk '/  upgrading\.\.\. 1s$/{t=NR} /  error: upgrade dry run exploded/{e=NR} /nix profile upgrade failed \(exit 7\)/{w=NR} END{exit !(t && e && w && t<e && e<w)}' "$TMP/up.all.err" \
+  && ck ok ok "FAIL+sleep row: 1s ticker precedes the failure output on the FAIL branch" \
+  || ck "$(cat "$TMP/up.all.err")" "fail-sleep" "FAIL+sleep order"
+
+cat > "$TMP/upg.targeted" <<'NIXERR'
+upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'
+these 1 derivations will be built:
+these 2 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
+building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'...
+NIXERR
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_OUT="$TMP/upg.targeted" \
+  NIXPM_TEST_UPGRADE_SLEEP=3 NIXPM_UPGRADE_TICK_SECS=1 \
+  run "$V2P" upgrade hello >"$TMP/upg.t.out" 2>"$TMP/upg.t.err"; rc=$?
+ck "$rc" 0 "targeted row: rc=0"
+ck "$(grep -c 'Upgrading hello\.\.\.' <(cat "$TMP/upg.t.out" "$TMP/upg.t.err") || true)" 1 \
+  "targeted row: Upgrading hello... appears exactly once across both streams (stdout header only)"
+grep -q '^==> Upgrading hello\.\.\.$' "$TMP/upg.t.out" && ck ok ok "targeted row: header stays on stdout" || ck "$(cat "$TMP/upg.t.out")" header "targeted header"
+grep -q '^  Upgrading hello\.\.\.$' "$TMP/upg.t.err" && ck leak miss "targeted row: upgrading-row live line not suppressed" || ck ok ok "targeted row: live upgrading-row line suppressed"
+grep -q '^  Building 1 derivation(s)\.\.\.$' "$TMP/upg.t.err" && grep -q '^  Fetching 2 path(s) (1\.0 MiB download, 2\.0 MiB unpacked)\.\.\.$' "$TMP/upg.t.err" \
+  && grep -q '^  building foo-1\.0$' "$TMP/upg.t.err" \
+  && ck ok ok "targeted row: phase/building/fetch lines still live on stderr" \
+  || ck "$(cat "$TMP/upg.t.err")" "targeted-live" "targeted live lines"
+awk '/  upgrading\.\.\. 1s$/{a=NR} /  upgrading\.\.\. 2s$/{b=NR} END{exit !(a && b && a<b)}' "$TMP/upg.t.err" \
+  && ck ok ok "targeted row: ticker 1s then 2s on stderr" || ck "$(cat "$TMP/upg.t.err")" "targeted-tick" "targeted ticker"
+
+NIXPM_UPGRADE_TICK_SECS=1 up_all "$TMP/upg.hello"; rc=$?
+ck "$rc" 0 "fast/orphan row: rc=0"
+sleep 2
+grep -q 'upgrading\.\.\.' "$TMP/up.all.err" && ck orphan miss "orphan ticker wrote after return" || ck ok ok "fast/orphan row: no ticker line in stderr 2s after return"
+
+( unset NIXPM_UPGRADE_TICK_SECS; NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_MIN_INDEX_MEM_MB=0 \
+    NIXPM_TEST_UPGRADE_OUT="$TMP/upg.hello" run "$V2P" upgrade ) >"$TMP/upg.def.out" 2>"$TMP/upg.def.err"; rc=$?
+ck "$rc" 0 "default-tick row: rc=0"
+grep -q 'upgrading\.\.\.' "$TMP/upg.def.err" && ck tick miss "unset tick printed a ticker line" || ck ok ok "default-tick row: unset NIXPM_UPGRADE_TICK_SECS prints no ticker line"
+grep -q 'upgrading\.\.\.' "$TMP/upg.def.out" && ck leak miss "default ticker leaked stdout" || ck ok ok "default-tick row: no ticker line on stdout"
+
+step "upgrade progress R2/R3: sourced live helper, raw capture, traps, validation"
+(
+  source "$TMP/helpers"
+  set +e +u; set +o pipefail 2>/dev/null
+  C_B=; C_RST=
+
+  ck "$NIXPM_UPGRADE_TICK_SECS" 10 "config default materialises tick 10 when unset"
+  env NIXPM_UPGRADE_TICK_SECS= bash -c "source \"$TMP/helpers\" >/dev/null 2>&1; printf '%s' \"\$NIXPM_UPGRADE_TICK_SECS\"" >"$TMP/tick.empty.out" 2>/dev/null
+  ck "$(cat "$TMP/tick.empty.out")" 10 "empty NIXPM_UPGRADE_TICK_SECS resolves to 10 at config load"
+  ck "$(_upgrade_tick_secs 1)" 1 "tick validator: 1 stays 1"
+  ck "$(_upgrade_tick_secs 15)" 15 "tick validator: 15 stays 15"
+  ck "$(_upgrade_tick_secs 007)" 7 "tick validator: leading zeros normalised"
+  for bad in '' 0 -5 abc 10x ' 10'; do
+    ck "$(_upgrade_tick_secs "$bad")" 10 "tick validator: '${bad:-<empty>}' falls back to 10"
+  done
+
+  # Observe the raw capture temp before production removes it (rm interceptor,
+  # no production seam): copy any temp from the dedicated TMPDIR first.
+  updir="$TMP/upobs"; mkdir -p "$updir"; rawcap="$TMP/upraw.captured"
+  rm() {
+    local a
+    for a in "$@"; do
+      if [[ -f "$a" && "$a" == "$updir"/* ]]; then command cp -f "$a" "$rawcap"; fi
+    done
+    command rm "$@"
+  }
+  live(){ # $1 sumfile, $2 mode, $3 fixture; env prefixes come from the caller
+    local sum="$1" mode="$2" fx="$3"
+    TMPDIR="$updir" PATH="$TMP/shim:$NONIXPATH" NIXPM_TEST_UPGRADE_OUT="$fx" \
+      _upgrade_run_v2_live "$sum" "$mode" _nix_x profile upgrade --all \
+      >"$TMP/up.src.out" 2>"$TMP/up.src.err"
+  }
+
+  # no-newline tail: raw byte-identical, final live line emitted, summary row
+  printf '%s\n' \
+    "unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache..." \
+    "these 1 derivations will be built:" \
+    "building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'..." > "$TMP/fix.nonl"
+  printf '%s' "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'" >> "$TMP/fix.nonl"
+  : > "$TMP/sum.nonl"; command rm -f "$rawcap"
+  live "$TMP/sum.nonl" all "$TMP/fix.nonl"; rc=$?
+  ck "$rc" 0 "no-newline fixture: rc=0"
+  if [[ -f "$rawcap" ]]; then ckf "$rawcap" "$TMP/fix.nonl" "no-newline fixture: raw capture byte-identical to fixture (cmp)"
+  else ck missing captured "no-newline fixture: raw capture was not observed"; fi
+  ckf "$TMP/up.src.err" <(printf '%s\n' \
+    '  Building 1 derivation(s)...' \
+    '  building foo-1.0' \
+    '  Upgrading hello...') "no-newline fixture: live view emits the final unterminated Upgrading line"
+  ck "$(PATH="$TMP/shim:$NONIXPATH" _v2_upgrade_summary "$TMP/sum.nonl")" "hello: old -> new" \
+    "no-newline fixture: summary renders the final upgrading row"
+  ck "$(find "$updir" -mindepth 1 | wc -l | tr -d ' ')" 0 "no-newline fixture: temp raw file removed"
+
+  # newline-terminated multi-line fixture: raw cmp, mapped lines present, unmatched absent
+  cat > "$TMP/fix.nl" <<'NIXERR'
+unpacking 'https://example.org/nixpkgs.tar.gz' into the Git cache...
+these 2 derivations will be built:
+building '/nix/store/2jh9r3ra2lkw7v8a4lmp7mrki61zgall-foo-1.0.drv'...
+building '/nix/store/k4bzskch1ps0vms9xvnr28rb31rv8kn9-builder.pl.drv'...
+these 37 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
+  /nix/store/k4bzskch1ps0vms9xvnr28rb00000005-listed
+warning: Found package 'foo', but it was not added from a flake, so it can't be checked for upgrades!
+unmatched chatter line
+NIXERR
+  cat > "$TMP/fix.nl.expected" <<'EOF'
+  Building 2 derivation(s)...
+  building foo-1.0
+  building builder.pl
+  Fetching 37 path(s) (1.0 MiB download, 2.0 MiB unpacked)...
+EOF
+  : > "$TMP/sum.nl"; command rm -f "$rawcap"
+  live "$TMP/sum.nl" all "$TMP/fix.nl"; rc=$?
+  ck "$rc" 0 "newline fixture: rc=0"
+  if [[ -f "$rawcap" ]]; then ckf "$rawcap" "$TMP/fix.nl" "newline fixture: raw capture byte-identical to fixture (cmp)"
+  else ck missing captured "newline fixture: raw capture was not observed"; fi
+  ckf "$TMP/up.src.err" "$TMP/fix.nl.expected" "newline fixture: all live-mapped lines present, unmatched lines absent live"
+
+  # large-volume (>=2,000 unique lines): catches early-exit filter/SIGPIPE
+  {
+    printf '%s\n' "upgrading 'legacyPackages.x86_64-linux.hello' from flake 'https://example/old' to 'https://example/new'"
+    i=1; while (( i <= 2000 )); do
+      printf "unpacking 'https://example.org/cache-%04d.tar.zst' into the Git cache...\n" "$i"
+      i=$((i + 1))
+    done
+    printf '%s\n' "upgrading 'legacyPackages.x86_64-linux.final' from flake 'https://example/old' to 'https://example/new'"
+  } > "$TMP/fix.large"
+  ck "$(LC_ALL=C sort -u "$TMP/fix.large" | wc -l | tr -d ' ')" 2002 "large fixture is 2,002 unique lines"
+  : > "$TMP/sum.large"; command rm -f "$rawcap"
+  NIXPM_TEST_UPGRADE_FAIL=7 NIXPM_TEST_UPGRADE_FAIL_OUT="$TMP/fix.large" live "$TMP/sum.large" all "$TMP/fix.large"; rc=$?
+  ck "$rc" 7 "large-volume fixture: rc is nix's rc (7), not the filter/pipeline status"
+  if [[ -f "$rawcap" ]]; then ckf "$rawcap" "$TMP/fix.large" "large-volume fixture: raw capture byte-identical (no SIGPIPE truncation)"
+  else ck missing captured "large-volume fixture: raw capture was not observed"; fi
+  ck "$(tail -n 1 "$TMP/up.src.err")" "  Upgrading final..." "large-volume fixture: final live line present"
+  ck "$(head -n 1 "$TMP/up.src.err")" "  Upgrading hello..." "large-volume fixture: first live line present"
+
+  # nix stdout sentinel does not reach the raw capture either
+  : > "$TMP/sum.sent"; command rm -f "$rawcap"
+  NIXPM_TEST_UPGRADE_STDOUT=SENTINEL live "$TMP/sum.sent" all "$TMP/upg.sent"; rc=$?
+  ck "$rc" 0 "sourced stdout sentinel: rc=0"
+  if [[ -f "$rawcap" ]]; then ckf "$rawcap" "$TMP/upg.sent" "sourced stdout sentinel: raw capture byte-identical to fixture (nix stdout not merged)"
+  else ck missing captured "sourced stdout sentinel: raw capture was not observed"; fi
+  ckf "$TMP/up.src.err" <(printf '  Upgrading hello...\n') "sourced stdout sentinel: only mapped stderr line emitted"
+
+  # invalid SLEEP values fall back to 0: raw/stderr show no sleep diagnostic
+  for slp in '' -2 abc; do
+    : > "$TMP/sum.slp"; command rm -f "$rawcap"
+    NIXPM_TEST_UPGRADE_SLEEP="$slp" live "$TMP/sum.slp" all "$TMP/fix.nl"; rc=$?
+    ck "$rc" 0 "invalid SLEEP '${slp:-<empty>}': rc=0"
+    if [[ -f "$rawcap" ]]; then ckf "$rawcap" "$TMP/fix.nl" "invalid SLEEP '${slp:-<empty>}': no sleep diagnostic in raw capture"
+    else ck missing captured "invalid SLEEP '${slp:-<empty>}': raw capture was not observed"; fi
+    ckf "$TMP/up.src.err" "$TMP/fix.nl.expected" "invalid SLEEP '${slp:-<empty>}': clean stderr"
+  done
+
+  # invalid TICK falls back to 10 (runtime: SLEEP=2 with TICK=abc emits no 1s tick/no arithmetic error)
+  : > "$TMP/sum.tick"; command rm -f "$rawcap"
+  NIXPM_UPGRADE_TICK_SECS=abc NIXPM_TEST_UPGRADE_SLEEP=2 live "$TMP/sum.tick" all "$TMP/fix.nl"; rc=$?
+  ck "$rc" 0 "invalid TICK runtime probe: rc=0"
+  ckf "$TMP/up.src.err" "$TMP/fix.nl.expected" "invalid TICK abc falls back to 10 (SLEEP=2: no 1s ticker, no arithmetic diagnostic)"
+  grep -qE 'division|arithmetic|syntax error|sleep:' "$TMP/up.src.err" && ck diag miss "invalid TICK emitted an arithmetic/sleep diagnostic" || ck ok ok "invalid TICK/SLEEP emit no sleep/arithmetic diagnostic"
+
+  # default-quiet row: _upgrade_run_v2 leaves stderr empty even with SLEEP/TICK set
+  : > "$TMP/sum.quiet"; command rm -f "$rawcap"
+  NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1 TMPDIR="$updir" PATH="$TMP/shim:$NONIXPATH" \
+    NIXPM_TEST_UPGRADE_OUT="$TMP/upg.sent" _upgrade_run_v2 "$TMP/sum.quiet" _nix_x profile upgrade --all \
+    >"$TMP/up.quiet.out" 2>"$TMP/up.quiet.err"; rc=$?
+  ck "$rc" 0 "default-quiet row: rc=0"
+  ck "$(wc -c < "$TMP/up.quiet.out" | tr -d ' ')" 0 "default-quiet row: no stdout"
+  ck "$(wc -c < "$TMP/up.quiet.err" | tr -d ' ')" 0 "default-quiet row: zero stderr with SLEEP=2 TICK=1 (no ticker)"
+  ck "$(grep -c '^upgrading ' "$TMP/sum.quiet" || true)" 1 "default-quiet row: summary capture still works"
+
+  # trap cleanup in _upgrade_run_v2_live's own scope
+  ck "$(trap -p RETURN INT TERM)" "" "trap table empty before live helper"
+  : > "$TMP/sum.trap"; command rm -f "$rawcap"
+  NIXPM_UPGRADE_TICK_SECS=1 live "$TMP/sum.trap" all "$TMP/upg.sent"; rc=$?
+  ck "$rc" 0 "trap-clear row: fast live call rc=0"
+  ck "$(trap -p RETURN INT TERM)" "" "trap -p RETURN INT TERM is empty after _upgrade_run_v2_live returns"
+  ck "$(find "$updir" -mindepth 1 | wc -l | tr -d ' ')" 0 "trap-clear row: temp raw file removed"
+) 2>/dev/null
+
 r="$(run "$NONIXPATH" help 2>&1)"
 printf '%s\n' "$r" | grep -q 'NIXPM_ALLOW_UNFREE' \
   && ck ok ok "help Configuration block lists the unfree knob" || ck miss ok "help unfree knob"
