@@ -8,7 +8,7 @@ A tiny, friendly package-manager wrapper around [Nix](https://nixos.org/). Inspi
 
 - **`search`**, **`install`**, **`remove`**, **`list`** — the basics, done cleanly
 - **`info`** — one-line metadata (description, homepage, license, main program)
-- **`upgrade`** — refreshes the package index first, then upgrades everything (like `pacman -Syu`), with live progress and a heartbeat while nix builds
+- **`upgrade`** — refreshes the package index first, then upgrades everything (like `pacman -Syu`); on the v2 backend it shows live progress and a heartbeat while nix builds
 - **`apps`** — see which installed Nix packages ship `.desktop` files
 - **`update` upgrade preview** — after refreshing channels, optionally shows exactly which installed packages can be upgraded using each backend's own dry run — on v2 `nix profile upgrade --all --dry-run`, on v1 `nix-env -u --dry-run` — so it uses nix's own version logic
 - **`generations`/`prune`** — inspect profile generations and how much disk each pins; prune old ones and GC
@@ -81,7 +81,7 @@ nixpm shell go
 nixpm update
 
 # Upgrade everything (refreshes the package index first, like pacman -Syu);
-# shows live progress + a heartbeat while nix builds, then what changed
+# on the v2 backend: live progress + a heartbeat while nix builds, then what changed
 nixpm upgrade
 
 # See how much disk each profile generation pins
@@ -97,13 +97,14 @@ nixpm prune 3 --gc
 
 ### A note on upgrade time
 
-Nix downloads prebuilt binaries when a cache has them and builds the rest
-locally. After a snapshot refresh, many installed packages may be rebuilt even
-when their versions do not change, so a multi-package upgrade can run for many
-minutes — especially on a machine with several packages installed. While it
-works, `nixpm upgrade` prints a periodic `upgrading... Ns` heartbeat on stderr
-so a long run still looks alive; the `==> Upgrades applied:` summary at the end
-lists what actually changed.
+On the v2 backend, Nix downloads prebuilt binaries when a cache has them and
+builds the rest locally; many installed packages may be rebuilt after a
+snapshot refresh even when their versions do not change, so a multi-package
+upgrade can run for many minutes — especially on a machine with several
+packages installed. While it works, `nixpm upgrade` prints a periodic
+`upgrading... Ns` heartbeat on stderr so a long run still looks alive; the
+`==> Upgrades applied:` summary at the end summarises what changed (version
+bumps are listed; same-version rebuilds are counted).
 
 ### Global flags
 
