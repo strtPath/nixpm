@@ -1,6 +1,8 @@
 # Upgrade progress spec — live feedback for v2 `nixpm upgrade`
 
-Status: DRAFT rev 1 — awaiting operator rulings on D1–D5.
+Status: DRAFT rev 1 — operator ruled the D-list 2026-12-17: D1=(b) filtered live stream of nix's
+stderr during the single `--all` call, D2=R1 mapping as written, D3=stderr, D4=preview unchanged
+for now, D5=heartbeat in. Awaiting senior sign-off.
 
 Base: dev @ `d192b07ccdc73032571c1885f7c91bc1434b5d7b` (every line citation re-verified against this SHA; the installed `~/.local/bin/nixpm` sha256 `559f085e…` equals `git show d192b07:bin/nixpm`).
 
@@ -23,10 +25,11 @@ Probed 2026-12-17 on the dev-tip build (nix 2.36.0, 18 flake-sourced profile ele
 - Test shim `tests/run.sh:111–118`: every `profile upgrade` call is intercepted; `NIXPM_TEST_UPGRADE_OUT` cats a fixture to stderr and exits 0, `NIXPM_TEST_UPGRADE_FAIL` exits with its rc after `NIXPM_TEST_UPGRADE_FAIL_OUT`; anything else (`nix build`, …) falls through to `exit 0` (119–120).
 - Each profile mutation writes a new generation: a throwaway profile's `nix profile history` showed `Version 1` after add, `Version 2 <- 1` after remove (relevant to D1(c)).
 - Per-element cost probes (`--dry-run --impure` against the current pin): `nix build` for age 1.29s, bws 1.27s, python313Packages.vllm 5.05s; `nix eval …#<attr>.version` 0.22s. Those are the costs behind D1(a).
+- All probes ran on nix 2.36.0. The box updated to nix 2.36.1 later the same day; the 2.36.1 stderr line shapes are expected to be identical but were not re-probed (the upgrade needed a daemon restart) — re-confirm the sample shapes against 2.36.1 before implementing the filter.
 
 ## Requirements
 
-_Assume D1=(b), D2=R1 mapping, D3=stderr, D4=preview unchanged, D5=heartbeat in. If any D is ruled otherwise, the affected lines are rewritten before the senior round._
+Operator-ruled 2026-12-17: D1=(b), D2=R1 mapping as written, D3=stderr, D4=preview unchanged for now, D5=heartbeat in.
 
 ### R1 — live filtered progress during upgrade calls
 
@@ -63,9 +66,11 @@ Acceptance:
 
 Change: while a live-streamed upgrade call runs, a ticker prints `  upgrading... <n>s` to stderr at 10s multiples — same 1s-sleep loop and `_stop_hb` RETURN/INT/TERM trap shape as `_build_search_index` (344–366), including the "clear the traps" rule (352–355) so no ticker outlives the helper or bleeds into the next command. Calls shorter than one interval print no ticker line.
 
+Test seam: shim `NIXPM_TEST_UPGRADE_SLEEP` (sleep N seconds before emitting the fixture/exit 0; default 0) and `NIXPM_UPGRADE_TICK_SECS` (default 10, read where the ticker starts; undocumented test override beside the other `NIXPM_*` defaults).
+
 Acceptance:
 - Fast shim upgrade: no `  upgrading...` line appears, and a command run immediately after in the same test sees none.
-- With the D5 test seam (shim sleep 2s, tick interval 1s): ticker lines appear before the summary; deleting the ticker reddens the row; default interval is 10.
+- Fixture with `NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1`: `  upgrading... 1s` then `  upgrading... 2s` appear before the summary; deleting the ticker reddens the row; with the default 10 a fast run prints no ticker line.
 
 ### R4 — scope: preview quiet, targeted deduplicated
 
@@ -77,13 +82,13 @@ Acceptance:
 
 - No shim rewrite: `NIXPM_TEST_UPGRADE_OUT` / `NIXPM_TEST_UPGRADE_FAIL` (tests/run.sh:111–118) feed the filter as fixtures. The 250-line copying fixture is generated in-test (printf loop), not stored as a literal.
 - The warning fixture uses the exact noise wording named in the bin/nixpm:843–844 contract (`warning: path ... not added from a flake`).
-- If D5 keeps the heartbeat, add shim `NIXPM_TEST_UPGRADE_SLEEP` (sleep that many seconds before emitting the fixture/exit 0; default 0) and a test-only tick-interval override (e.g. `NIXPM_UPGRADE_TICK_SECS`, default 10, read where the ticker starts, not documented in help/README).
+- Add shim `NIXPM_TEST_UPGRADE_SLEEP` (sleep that many seconds before emitting the fixture/exit 0; default 0) and the `NIXPM_UPGRADE_TICK_SECS` test override (default 10, read where the ticker starts, not documented in help/README) per R3.
 - Add rows for R1 mapping, R2 integrity, R3 heartbeat seam, R4 scoping; re-measure the suite total on the final row set; suite green; shellcheck clean.
 
-## Open decisions
+## Decisions (operator, 2026-12-17)
 
-- **D1 — progress shape.** (a) Two-phase: `profile upgrade --all --dry-run` plan (measured 13–20s) → per-element `nix build` (measured 1.3–5.1s eval each; loses cross-package parallelism; roughly +50s overhead) → one final `profile upgrade --all` apply. Gives true per-package start/finish lines, one profile generation, and no profile change until apply succeeds. (b) **[recommended]** Keep the single `profile upgrade --all` call; stream a filtered view of nix's own stderr (R1) plus heartbeat. Zero extra nix calls; parallelism, atomic apply and single generation preserved; shows the 18 `upgrading` lines arriving over ~20s and live build/fetch progress; no per-package completion events, because nix's `--all` is one batch and the final summary reports results. (c) Loop `nix profile upgrade <key>` per element, reusing the targeted loop: true per-package boundaries, but one evaluation and one profile generation per element (measured `Version 1 → Version 2` per mutation) and partial upgrades on mid-loop failure. (d) Heartbeat only, no nix-derived lines. **Recommended: (b)** — it removes the blank wait without changing what nix does or how many generations appear; (a) is the only shape that manufactures per-package completion, at the measured cost.
-- **D2 — live mapping.** Humanized R1 table (recommended) vs raw nix stderr pass-through (v1-`tee` style, 1,778 lines including every `copying path`) vs phase headers only (no building lines or fetch milestones). Wording/format changes are a one-line edit before review.
-- **D3 — stream destination.** stderr (recommended: matches nix's progress convention and the search-index heartbeat at 363; stdout keeps nixpm's narrative and summary) vs stdout beside `out`/`info`.
-- **D4 — preview.** Keep the `nixpm update` preview silent during its dry run (recommended; it has its own rendered block at 918–933) vs stream the preview dry run too. Recommend unchanged.
-- **D5 — heartbeat.** Include the 10s `  upgrading... <n>s` ticker (recommended: nix's stderr goes silent after a `building` line while a local build runs, which is the blank-wait complaint) vs drop it. If kept, specify the R5 test seam (shim sleep knob + test-only tick-interval override).
+- **D1 — progress shape. RULED: (b)** — keep the single `profile upgrade --all` call and stream a filtered view of nix's own stderr (R1) plus the heartbeat; zero extra nix calls, parallelism, atomic apply and a single profile generation preserved. Rejected alternatives: (a) two-phase dry-run plan (13–20s) + per-element `nix build` (1.3–5.1s eval each) + final apply — the only shape giving true per-package completion, at ~+50s overhead and sequentialized builds; (c) per-element `profile upgrade <key>` loop — one evaluation and one profile generation per element (measured `Version 1 → Version 2` per mutation) and partial upgrades on mid-loop failure; (d) heartbeat only — no nix-derived progress.
+- **D2 — live mapping. RULED: R1 table as written** — humanized lines (`Upgrading <display>...`, phase headers, `building <name>`, `fetched <count>/<N> paths...`), not raw nix stderr or phase-headers-only.
+- **D3 — stream destination. RULED: stderr** — live progress and heartbeat on fd 2; nixpm's header/summary stay on stdout; matches nix's own convention and the search-index heartbeat (bin/nixpm:363).
+- **D4 — preview. RULED: unchanged for now** — the `nixpm update` preview stays summary-only; may be revisited in a later card.
+- **D5 — heartbeat. RULED: in** — 10s `  upgrading... <n>s` ticker with the R3 acceptance and R5 test seam (`NIXPM_TEST_UPGRADE_SLEEP`, `NIXPM_UPGRADE_TICK_SECS`).
