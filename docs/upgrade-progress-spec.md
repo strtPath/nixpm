@@ -1,91 +1,147 @@
 # Upgrade progress spec — live feedback for v2 `nixpm upgrade`
 
-Status: DRAFT rev 1 — operator ruled the D-list 2026-12-17: D1=(b) filtered live stream of nix's
+Status: DRAFT rev 2 — operator ruled the D-list 2026-12-17: D1=(b) filtered live stream of nix's
 stderr during the single `--all` call, D2=R1 mapping as written, D3=stderr, D4=preview unchanged
-for now, D5=heartbeat in. Awaiting senior sign-off.
+for now, D5=heartbeat in. Rev 2 folds the senior round-1 NO-GO 5/10
+(~/.hermes/reviews/nixpm-upgrade-progress-card-seniordev-verdict-r1.txt): B1–B5, H1–H6, M1–M6,
+N1–N4 addressed — pinned regexes, milestone rules, capture mechanism, default-quiet
+`_upgrade_run_v2` + explicit live helper, race-free heartbeat rows, real warning wordings,
+corrected size/range claims. Awaiting senior sign-off.
 
 Base: dev @ `d192b07ccdc73032571c1885f7c91bc1434b5d7b` (every line citation re-verified against this SHA; the installed `~/.local/bin/nixpm` sha256 `559f085e…` equals `git show d192b07:bin/nixpm`).
 
-Scope: the v2 backend's `upgrade` verb, full (`nixpm upgrade`) and targeted (`nixpm upgrade <pkg>…`). v1 is untouched — `_upgrade_run` already streams nix output through `tee` (bin/nixpm:1493–1508). No version bump or release prep in the feature PR.
+Scope: the v2 backend's `upgrade` verb, full (`nixpm upgrade`) and targeted (`nixpm upgrade <pkg>…`). v1 is untouched — `_upgrade_run` already streams nix output through `tee` (bin/nixpm:1493–1509). The implementation PR touches only `bin/nixpm` and `tests/run.sh`; no README/help/CHANGELOG/version edits (help's `upgrade` text and README's summary wording stay true; the test override env vars stay undocumented).
 
 ## Context (live probes)
 
-Probed 2026-12-17 on the dev-tip build (nix 2.36.0, 18 flake-sourced profile elements, 0 path elements):
+Probed 2026-12-17 on the dev-tip build. At probe time the box ran nix 2.36.0 with 18 flake-sourced profile elements and 0 path elements (it moved to nix 2.36.1 later the same day; see the last bullet).
 
 - Blank full upgrade today: `_upgrade_v2` prints `out "Upgrading all installed packages..."` (bin/nixpm:1133), then calls `_upgrade_run_v2` (1134), which runs nix with `2>"$errfile" >/dev/null` (853) and prints nothing more on success until the summary block (1181–1192). A live run's terminal stayed on that header while its hidden stderr file grew to 153,880 bytes / 1,778 lines.
 - Targeted upgrades: `out "Upgrading ${pkg}..."` per name (1156), then the same silent call (1157); nothing until the summary (1181–1192).
-- nix's stderr for `nix --extra-experimental-features nix-command --extra-experimental-features flakes profile upgrade --all --impure` is the only progress source (captured sample: `~/.hermes/cache/scratch/nixpm-upgrade-all-stderr-sample.log`):
-  - line 1: `unpacking '<new nixpkgs tarball>' into the Git cache...` (0.6s in a timestamped dry-run replay);
-  - lines 2–19: one `upgrading '<attrPath>' from flake '<old>' to '<new>'` per element, arriving 1.8s–20.1s (0.2–1.9s apart) — all 18 are out before any build/fetch line;
-  - line 20: `these 21 derivations will be built:` + 21 store paths (21–41); line 42: `these 1041 paths will be fetched (2.0 GiB download, 9.5 GiB unpacked):` + 1041 paths (43–1083); then interleaved `copying path '<store-path>' from '<url>'...` (688 seen when a run stopped) and `building '<drv>'...` (7). There is no completion line for either, and nothing more while a local derivation builds (no `-L`).
+- nix's stderr is the only progress source. Sample path (authoritative copy): `/home/opal/.hermes/reviews/nixpm-upgrade-progress-stderr-sample.log` (1,778 lines, 153,880 bytes, byte-identical to the scratch copy). Captured from `nix --extra-experimental-features nix-command --extra-experimental-features flakes profile upgrade --all --impure` — `--impure` and `NIXPKGS_ALLOW_UNFREE=1` are present only because this box has `NIXPM_ALLOW_UNFREE=true`; with the knob off, the flags are absent, the line shapes are the same.
+  - line 1: `unpacking '<new nixpkgs tarball>' into the Git cache...`
+  - lines 2–19: one `upgrading '<attrPath>' from flake '<old>' to '<new>'` per element — all 18 are out before any build/fetch line (a timestamped dry-run replay on 2.36.0 saw them arrive over 1.8s–20.1s, 0.2–1.9s apart);
+  - line 20: `these 21 derivations will be built:` + 21 store paths (21–41); line 42: `these 1041 paths will be fetched (2.0 GiB download, 9.5 GiB unpacked):` + 1,041 paths (43–1083); then interleaved `copying path '<store-path>' from '<url>'...` (688 lines by the time the run stopped) and `building '<drv>'...` (7). There is no completion line for either, and nothing more while a local derivation builds (no `-L`).
   - stdout is empty for the call; rc 0.
-- `profile upgrade --all --dry-run` (same flags `_nix_x_unfree` builds, 205–215): rc 0, 13.1s once / 20.2s on a repeat, 19 stderr lines, 0 stdout bytes.
-- Suppression is deliberate for noise: `warning: path ... not added from a flake` lines must never be echoed and are not counted as upgrades (comment, 842–845); the summary reads only `^upgrading ` lines from the full captured file (854, 1168–1179).
-- Raw stream size vs live view: the sample is 1,778 lines; the R1 mapping below emits ≤ ~55 lines for the same stream (18 package lines + 2 phase headers + ≤ 21 building lines + ≤ 11 fetch milestones + optional heartbeat).
-- Test shim `tests/run.sh:111–118`: every `profile upgrade` call is intercepted; `NIXPM_TEST_UPGRADE_OUT` cats a fixture to stderr and exits 0, `NIXPM_TEST_UPGRADE_FAIL` exits with its rc after `NIXPM_TEST_UPGRADE_FAIL_OUT`; anything else (`nix build`, …) falls through to `exit 0` (119–120).
-- Each profile mutation writes a new generation: a throwaway profile's `nix profile history` showed `Version 1` after add, `Version 2 <- 1` after remove (relevant to D1(c)).
-- Per-element cost probes (`--dry-run --impure` against the current pin): `nix build` for age 1.29s, bws 1.27s, python313Packages.vllm 5.05s; `nix eval …#<attr>.version` 0.22s. Those are the costs behind D1(a).
-- All probes ran on nix 2.36.0. The box updated to nix 2.36.1 later the same day; the 2.36.1 stderr line shapes are expected to be identical but were not re-probed (the upgrade needed a daemon restart) — re-confirm the sample shapes against 2.36.1 before implementing the filter.
+- `profile upgrade --all --dry-run` (same flags `_nix_x_unfree` builds, 205–215): rc 0, 13.1s once / 20.2s on a repeat, 19 stderr lines, 0 stdout bytes (measured on 2.36.0).
+- Suppression is deliberate for noise: warning lines must never be echoed live and are not counted as upgrades (comment, 842–845); the summary reads only `^upgrading ` lines from the full captured file (854, 1168–1179). The comment paraphrases the warning as `warning: path ... not added from a flake`; nix's real wordings are `warning: Found package '<name>', but it was not added from a flake, so it can't be checked for upgrades!` and `warning: Found package '<name>', but it was added from a locked flake reference so it can't be upgraded!`. Live suppression covers every `^warning:` and `^error:` line.
+- Size accounting (corrects rev 1's "≤ ~55 for the same stream"): the saved 1,778-line sample maps to exactly **33** live lines — 18 `Upgrading` + 2 phase headers + 7 `building` + 6 milestones (100–600). A completed run of that upgrade (21 derivations, 1,041 paths, milestones 100–1000 plus 1041) maps to **52** lines without heartbeat (18 + 2 + 21 + 11); the heartbeat adds one line per 10s elapsed, so there is no fixed upper bound.
+- Test shim `tests/run.sh:111–120`: every `profile upgrade` call is intercepted; `NIXPM_TEST_UPGRADE_OUT` cats a fixture to stderr and exits 0, `NIXPM_TEST_UPGRADE_FAIL` exits with its rc after `NIXPM_TEST_UPGRADE_FAIL_OUT`; the search branch is 119, then `exit 0` at 120.
+- Each profile mutation writes a new generation: a throwaway profile's `nix profile history` showed `Version 1` after add, `Version 2 <- 1` after remove (measured on 2.36.0; relevant to rejected D1(c)).
+- Per-element cost probes (`--dry-run --impure`, 2.36.0): `nix build` for age 1.29s, bws 1.27s, python313Packages.vllm 5.05s; `nix eval …#<attr>.version` 0.22s. Those are the costs behind rejected D1(a).
+- 2.36.1: line-template strings in the 2.36.1 binaries (`unpacking '%s'`, `upgrading '%s' from flake '%s' to '%s'`, `these %d derivations will be built:`, `these %d paths will be fetched (%s download, %s unpacked):`, `building '%s'`, `copying path '%s' from '%s'`) match the 2.36.0 shapes. Before building the filter, the implementer runs one live `profile upgrade --all --dry-run` on the restarted 2.36.1 daemon and confirms the sample families (and checks for any new warning family).
 
 ## Requirements
 
-Operator-ruled 2026-12-17: D1=(b), D2=R1 mapping as written, D3=stderr, D4=preview unchanged for now, D5=heartbeat in.
+Operator-ruled 2026-12-17: D1=(b), D2=R1 mapping as written, D3=stderr, D4=preview unchanged for now, D5=heartbeat in. Every rule below is pinned; deviations are findings.
 
-### R1 — live filtered progress during upgrade calls
+### R1 — live filtered progress mapping
 
 Current: silence (Context).
 
-Change: while a `profile upgrade` call made by `_upgrade_v2` runs (full `profile upgrade --all` at 1134, targeted `profile upgrade "$key"` at 1157), stream nix's stderr through a line filter to **stderr**, while still recording the complete raw stderr for post-processing. Exact mapping (nix 2.36 line shapes; unmatched lines are suppressed live and recorded only):
+Change: `_upgrade_v2` routes its two live calls through a new helper `_upgrade_run_v2_live <sumfile> <all|targeted> <cmd…>` (R4). While the command runs, nix's stderr streams through a line filter to **stderr**; the raw stream is captured byte-identically for post-processing (R2). The filter matches only these anchored EREs and emits exactly these lines in arrival order:
 
-| nix stderr line | live line (stderr) |
+| nix stderr line (ERE) | live line (stderr) |
 |---|---|
-| `upgrading '<attrPath>' from flake '<old>' to '<new>'` | `  Upgrading <display>...` — `<display>=${attrPath##*.}`; full-upgrade calls only (R4) |
-| `these <N> derivations will be built:` | `  Building <N> derivation(s)...` |
-| `these <N> paths will be fetched (<detail>):` | `  Fetching <N> path(s) (<detail>)...` |
-| `building '/nix/store/<hash>-<name>.drv'...` | `  building <name>` (hash and `.drv` stripped) |
-| `copying path ...` | count; at count 100, 200, … and at `<N>` (the announced fetch total): `  fetched <count>/<N> paths...` |
+| `^upgrading '[^']+' from flake '[^']+' to '[^']+'$` | `  Upgrading <display>...` — `<display>=${attrPath##*.}`; `all` mode only (R4) |
+| `^these [0-9]+ derivations will be built:$` | `  Building <N> derivation(s)...` — literal `(s)` even for N=1 |
+| `^these ([0-9]+) paths will be fetched \((.*)\):$` — greedy detail | `  Fetching <N> path(s) (<detail>)...` — detail verbatim, safe for inner `)` |
+| `^building '/nix/store/([0-9a-z]{32})-([^']+)\.drv'\.\.\.$` | `  building <name>` — capture 2 (32-char nix base32 hash; never hex `[0-9a-f]`; keep dots/dashes in the name: `builder.pl`, `python3-3.14.10-env`, `lrgp-rs`, `source`, `rsLXST`) |
+| `^copying path ` | counted per the milestone rules; never printed raw |
+| `^unpacking `, `^warning:`, `^error:`, every other line (including listed `  /nix/store/…` path lines and blank chatter) | suppressed live; captured only |
 
-The `unpacking ... into the Git cache...` line is suppressed. No `warning:` or `error:` line is printed live; the failure excerpt and unfree hint stay on the existing `_upgrade_run_v2` path (855–880) and must not appear twice. nix stdout stays discarded.
+Notes:
+- `upgrading` lines without the `from flake` clause are **not** live-mapped (suppressed live) but remain captured and summarised by the existing optional-flake summary regex.
+- `<display>` deliberately takes the last dot segment (`kdePackages.filelight` → `filelight`, `python313Packages.vllm` → `vllm`), matching the existing summary rows and not the qualified `list` display; pin it with a fixture.
+- `unpacking ... into the Git cache...` is suppressed. No warning/error line is ever echoed live; the failure excerpt and unfree hint stay on the existing post-run path (855–880, 873–880) and must not print twice. nix stdout stays discarded.
+
+Milestone rules (with `copied` = cumulative count of `^copying path ` lines; `N` = capture from the most recent `these N paths will be fetched` header; `copied` never resets, lines are never deduplicated):
+1. Every fetch header prints and sets `N`. Copying lines seen before any header increment `copied` silently; no milestone is printed until a positive numeric `N` is known.
+2. On each copying line after incrementing `copied`, with a positive integer `N`:
+   - `copied > N`: print nothing (overrun and duplicates stay silent, no `fetched 300/250`).
+   - `copied == N`: print `  fetched <copied>/<N> paths...` once for that total; a total that was already reached is not printed again (if a later header arrives with `N <= copied`, it prints the header only).
+   - `copied < N`: print `  fetched <copied>/<N> paths...` iff `copied` is a multiple of 100.
+3. `N < 100`: the final line prints when `copied == N` (e.g. N=37 → `fetched 37/37` only).
+4. `N` a multiple of 100: exactly one line at `copied == N` (e.g. N=100 → `fetched 100/100` once, not twice).
+5. `N` not a multiple of 100: each multiple of 100 below `N`, then the final `N` (e.g. N=250 → `100/250`, `200/250`, `250/250`).
+6. Multiple headers: cumulative `copied` is retained; milestones evaluate against the latest total; no reprint of a reached final.
+7. Zero/absent total: the header prints (`Fetching 0 path(s) (...)...`); no milestone is ever printed for total 0, absent, or empty `N`.
+8. Output is strictly stream order: a milestone prints on the copying line that reaches its count, before any later line. The sample has a `building` line at copy count 518, between the 500 and 600 milestones.
 
 Acceptance:
-- Fixture `upgrading 'legacyPackages.x86_64-linux.hello' from flake ... to ...` with versions `hello 1.0.0 2.0.0`: `nixpm upgrade` prints `  Upgrading hello...` before `==> Upgrades applied:`, and the existing rendered summary row is unchanged.
-- Fixture with `these 3 derivations will be built:`, `these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):`, 250 `copying path ...` lines and one `building '/nix/store/<32 hex>-foo-1.0.drv'...` line: output contains `  Building 3 derivation(s)...`, `  Fetching 250 path(s) (1.0 MiB download, 2.0 MiB unpacked)...`, `  building foo-1.0`, and exactly `  fetched 100/250 paths...`, `  fetched 200/250 paths...`, `  fetched 250/250 paths...`; no raw `copying path` line is printed live.
-- Fixture carrying `unpacking ...`, `warning: path ... not added from a flake` and an `error: ...` block: none of those lines appears live; on `NIXPM_TEST_UPGRADE_FAIL` the existing ≤12-line last-error-block excerpt still prints exactly once (plus the unfree hint when applicable, 873–880).
-- Unknown/chatter lines (e.g. `warning: foo`, a malformed `building` line) are silent live but stay in the captured file: summary counts (`nupg`/`raw`) and the unparseable-line warning are unchanged.
+- Fixture `upgrading 'legacyPackages.x86_64-linux.hello' from flake ... to ...` + versions `hello 1.0.0 2.0.0`: `nixpm upgrade` prints `  Upgrading hello...` on stderr before `==> Upgrades applied:` on stdout, and the summary row is unchanged.
+- Multi-dot fixture `upgrading 'legacyPackages.x86_64-linux.kdePackages.filelight' ...`: `  Upgrading filelight...`.
+- Non-flake fixture `upgrading 'legacyPackages.x86_64-linux.hello' from 'https://example/old' to 'https://example/new'` (no `from flake`): no live `  Upgrading ...` line; the existing summary still renders it.
+- Phase/building fixture: `these 3 derivations will be built:`, the listed `  /nix/store/…` paths, `these 250 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):`, its listed paths, one `building '/nix/store/k4bzskch1ps0vms9xvnr28rb31rv8kn9-foo-1.0.drv'...` line, one with `-builder.pl.drv`, one with `-python3-3.14.10-env.drv`, and 250 unique `copying path '/nix/store/…' from 'https://cache.nixos.org'...` lines → stderr has `  Building 3 derivation(s)...`, `  Fetching 250 path(s) (1.0 MiB download, 2.0 MiB unpacked)...`, `  building foo-1.0`, `  building builder.pl`, `  building python3-3.14.10-env`, and exactly `  fetched 100/250 paths...`, `  fetched 200/250 paths...`, `  fetched 250/250 paths...`; no raw `copying path` line and no listed path line appears live.
+- Fetch detail containing `)`: header `these 2 paths will be fetched (1.0 GiB download (compressed), 2.0 GiB unpacked):` renders with the full detail through the final `):`.
+- Milestone edge fixtures: N=37 → only `  fetched 37/37 paths...`; N=100 → exactly one `  fetched 100/100 paths...`; 255 copying lines with N=250 → milestones through `250/250` and nothing at 255; two fetch headers (e.g. N=250 then N=500 mid-stream) → both headers print, `copied` cumulative, no reprint of a reached final; a copying line before any header stays silent with no milestone; `these 0 paths will be fetched (0 bytes download, 0 bytes unpacked):` prints the header and never a milestone.
+- Interleaved ordering fixture (N=600, one `building` line after the 500th copying line and before the 600th): line numbers show `fetched 500/600` < `building …` < `fetched 600/600` in stream order.
+- Fixture with `unpacking ...`, both real warning wordings (flake-missing and locked-flake) and an `error: ...` block: none appears live (neither stream), and the `NIXPM_TEST_UPGRADE_FAIL` run still prints the existing ≤12-line last-error-block excerpt exactly once (plus the unfree hint when applicable).
 
-### R2 — capture, rc and post-processing unchanged
+### R2 — capture, rc, and drain mechanics
 
-Change: raw stderr capture stays complete and line-preserving in the temp file before any parse; nix's rc propagates unchanged (`7`, `143`, …); `_v2_upgrade_summary`, `nupg`/`raw`/`shown`/`rebuilt` accounting, the unparseable-line warning, the path note and the summary block (1165–1197) are untouched. No new external dependency.
+Change: `_upgrade_run_v2_live` runs the command as a **synchronous pipeline**; no process substitution and no async reader:
+
+```bash
+if "$@" 2>&1 >/dev/null | tee "$errfile" | <total-filter> >&2; then
+  rc=0
+else
+  st=("${PIPESTATUS[@]}"); rc=${st[0]}
+fi
+```
+
+- The raw capture (`tee "$errfile"`) is byte-identical to nix's stderr — including a final line with no trailing newline — and is complete before any grep, summary, accounting, or `rm -f "$errfile"` runs (the pipeline itself is the drain barrier; a FIFO with an explicit wait is the equivalent alternative).
+- The filter is total: reads every line to EOF (including a final unterminated line), flushes per line, never exits early (no `head`, no `grep -m`, no exit-on-match), and always exits 0. `awk` (or `while IFS= read -r line || [[ -n "$line" ]]`) is fine; a naive `while read` that drops an unterminated last line is not.
+- `rc` is nix's rc (`PIPESTATUS[0]` or a dedicated rc file), never the filter's and never the pipeline's `$?`; no `|| rc=$?` after the pipeline under `set -euo pipefail`.
+- nix stdout stays `/dev/null` (not merged into the filter or raw file).
+- After the pipeline drains: existing `_upgrade_run_v2` post-processing runs unchanged (`grep -E "^upgrading "` into sumfile at 854, failure excerpt/unfree hint 855–880, temp-file removal 882, `return "$rc"` 883). `_v2_upgrade_summary`, `nupg`/`raw`/`shown`/`rebuilt` accounting, the unparseable-line warning, the path note and the summary block (1165–1197) are untouched.
+- `_upgrade_run_v2` keeps its current **quiet** behavior as the default; `_upgrade_run_v2_live` is an explicit opt-in used only by `_upgrade_v2` (R4).
 
 Acceptance:
-- Every existing upgrade, preview and unfree row (`tests/run.sh:886–1058`) stays green with fixture-driven deltas only: `NIXPM_TEST_UPGRADE_FAIL=7` still yields rc 7 and the existing `upgrade failed (exit 7)` wording; `NIXPM_TEST_UPGRADE_FAIL_OUT` excerpts are byte-identical; up-to-date and path-note wording unchanged.
-- A fixture whose last line has no trailing newline still leaves the raw capture complete enough for the existing summary (line-preserving capture).
-- The reprocessed error excerpt still anchors on the last `error:` line after a stream that contained live-filtered lines.
+- Existing rows stay green with fixture-driven deltas only: preview 248–340, unfree 363–411, excerpt/helper/direct rows 413–560 (including the sourced `_upgrade_run_v2` success row at 550–560 that asserts zero stderr — this pins quiet-by-default), upgrade rows 921–1058, and the rc rows 282–285. `NIXPM_TEST_UPGRADE_FAIL=7` still yields rc 7 and the existing `upgrade failed (exit 7)` wording; excerpts stay byte-identical; up-to-date/path-note wording unchanged.
+- Unique multi-line fixture (no duplicate lines) ending in `upgrading '…'` with no trailing newline: raw `$errfile` compares byte-identical to the fixture (`cmp`), the summary renders the final row, and the live view emits that final `  Upgrading …` line.
+- Newline-terminated multi-line fixture: raw capture byte-identical to the fixture; all live-mapped lines present, unmatched lines absent live.
+- Error-anchor row: fixture containing live-mapped lines plus two `error:` blocks still excerpts the last block (≤12 non-blank lines) exactly once from the raw file.
+- nix stdout sentinel: shim knob `NIXPM_TEST_UPGRADE_STDOUT="SENTINEL"` writes that line to stdout in the `profile upgrade` branch; the sentinel appears in neither stdout nor stderr and the summary is intact.
+- rc from nix, not the filter: the FAIL=7 rows above and direct sourced-helper calls.
 
 ### R3 — heartbeat while a live call runs
 
-Change: while a live-streamed upgrade call runs, a ticker prints `  upgrading... <n>s` to stderr at 10s multiples — same 1s-sleep loop and `_stop_hb` RETURN/INT/TERM trap shape as `_build_search_index` (344–366), including the "clear the traps" rule (352–355) so no ticker outlives the helper or bleeds into the next command. Calls shorter than one interval print no ticker line.
+Change: while `_upgrade_run_v2_live` runs (both modes), a background ticker prints `  upgrading... <n>s` to **stderr** at interval multiples — same 1s-sleep loop and `_stop_hb` shape as `_build_search_index` (344–366), including `kill`/`wait` and `trap - RETURN INT TERM` (352–355): started before the pipeline, stopped immediately after the pipeline drains and before the summary, traps cleared so no ticker outlives the helper.
 
-Test seam: shim `NIXPM_TEST_UPGRADE_SLEEP` (sleep N seconds before emitting the fixture/exit 0; default 0) and `NIXPM_UPGRADE_TICK_SECS` (default 10, read where the ticker starts; undocumented test override beside the other `NIXPM_*` defaults).
+- Config default: `: "${NIXPM_UPGRADE_TICK_SECS:=10}"` in the config block beside the other `NIXPM_*` test hooks (with a test-hook comment, near lines 53–56), not documented in help/README. The ticker reads it into a local at start and validates a positive integer (empty, 0, or non-numeric falls back to 10).
+- Test seam: the shim's `profile upgrade` branch (tests/run.sh:111) sleeps `NIXPM_TEST_UPGRADE_SLEEP` seconds at its top, before **both** the FAIL and OUT branches (non-negative integer, default 0; invalid falls back to 0).
 
 Acceptance:
-- Fast shim upgrade: no `  upgrading...` line appears, and a command run immediately after in the same test sees none.
-- Fixture with `NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1`: `  upgrading... 1s` then `  upgrading... 2s` appear before the summary; deleting the ticker reddens the row; with the default 10 a fast run prints no ticker line.
+- Preview/quiet calls never start the ticker (R4 row).
+- Slow row: `NIXPM_TEST_UPGRADE_SLEEP=3 NIXPM_UPGRADE_TICK_SECS=1` with stdout/stderr captured to separate files: stderr contains `  upgrading... 1s` then `  upgrading... 2s` (line-number order; do not assert absence of `3s`), both before the summary line; stdout has no ticker line.
+- Fast/orphan row (never command substitution — an orphan ticker hangs it): capture to files, run a fast upgrade with `NIXPM_UPGRADE_TICK_SECS=1`, sleep 2s after return, assert no `  upgrading...` line in stderr; from a sourced helper, assert `trap -p RETURN INT TERM` is empty after `_upgrade_run_v2_live` returns.
+- Default-tick row: fast upgrade with only `NIXPM_UPGRADE_TICK_SECS` unset prints no ticker line.
 
-### R4 — scope: preview quiet, targeted deduplicated
+### R4 — scope: preview quiet, targeted deduplicated, modes explicit
 
-- `_preview_updates_v2`'s dry run (896) and the `nixpm update` prompt stay summary-only (no live lines, no heartbeat; rendered block at 918–933 unchanged).
-- Targeted calls (1157) use the same live filter but suppress the `upgrading`-row mapping: the `out "Upgrading ${pkg}..."` header (1156) already names the package, so with fixture `upgrading 'legacyPackages.x86_64-linux.hello' ...` the string `Upgrading hello...` appears once, not twice. Phase/building/fetch lines appear for targeted calls identically.
-- v1 `upgrade` path untouched; v2 only.
+- `_upgrade_run_v2` stays quiet by default (current behavior); preview's call (896) is untouched and its rendered block (918–933) unchanged — no live lines and no ticker for preview (D4).
+- `_upgrade_v2` calls `_upgrade_run_v2_live "$sumfile" all _nix_x_unfree profile upgrade --all` (replaces 1134) and `_upgrade_run_v2_live "$sumfile" targeted _nix_x_unfree profile upgrade "$key"` (replaces 1157).
+  - `all` mode: every R1 mapping plus heartbeat.
+  - `targeted` mode: every R1 mapping **except** the `upgrading`-row line, plus heartbeat.
+- The targeted header `out "Upgrading ${pkg}..."` (1156) stays; with fixture `upgrading 'legacyPackages.x86_64-linux.hello' from flake ... to ...`, `Upgrading hello...` appears exactly once (the header), not twice; targeted phase/building/fetch lines and heartbeat still appear live on stderr.
+- v1 `upgrade` untouched; implementation PR touches only `bin/nixpm` and `tests/run.sh`.
+
+Acceptance:
+- Preview-quiet row: drive the preview (`_preview_updates_v2` via the existing sourced/CLI preview fixture) with a live-family fixture plus `NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1`; assert the rendered summary is present (positive) and stdout/stderr contain zero live-family lines (`Upgrading …`, `Building …`, `Fetching …`, `fetched …`, `building …`) and zero ticker lines.
+- Targeted row: `nixpm upgrade hello` with a fixture carrying the hello `upgrading` line, `these … derivations` / `these … paths will be fetched` headers and a `building` line, plus `NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1`: stderr has phase/building/fetch lines and ticker lines; count of `Upgrading hello...` across both streams is exactly 1.
+- Default-quiet row: direct sourced `_upgrade_run_v2` call with an `upgrading`-line fixture leaves stderr empty (existing 550–560 row) and prints no ticker line with `NIXPM_TEST_UPGRADE_SLEEP=2 NIXPM_UPGRADE_TICK_SECS=1`.
 
 ### R5 — tests and harness
 
-- No shim rewrite: `NIXPM_TEST_UPGRADE_OUT` / `NIXPM_TEST_UPGRADE_FAIL` (tests/run.sh:111–118) feed the filter as fixtures. The 250-line copying fixture is generated in-test (printf loop), not stored as a literal.
-- The warning fixture uses the exact noise wording named in the bin/nixpm:843–844 contract (`warning: path ... not added from a flake`).
-- Add shim `NIXPM_TEST_UPGRADE_SLEEP` (sleep that many seconds before emitting the fixture/exit 0; default 0) and the `NIXPM_UPGRADE_TICK_SECS` test override (default 10, read where the ticker starts, not documented in help/README) per R3.
-- Add rows for R1 mapping, R2 integrity, R3 heartbeat seam, R4 scoping; re-measure the suite total on the final row set; suite green; shellcheck clean.
+- Baseline at d192b07 (frozen review worktree, 2026-12-17): `bash tests/run.sh` 585 pass / 0 fail; `shellcheck` 0.10.0 clean over `bin/nixpm tests/run.sh scripts/install.sh`; `make lint` rc 0. Re-measure the suite total on the final row set; suite green; shellcheck clean.
+- Shim changes (tests/run.sh:111–120): add `NIXPM_TEST_UPGRADE_SLEEP` at the top of the `profile upgrade` branch (both FAIL/OUT paths); add `NIXPM_TEST_UPGRADE_STDOUT` writing its value to stdout in that branch (default unset). Keep OUT/FAIL semantics otherwise.
+- Warning fixtures use nix's real wordings: `warning: Found package 'foo', but it was not added from a flake, so it can't be checked for upgrades!` and `warning: Found package 'bar', but it was added from a locked flake reference so it can't be upgraded!`.
+- Fixtures generated in-test use real shapes: 32-char base32 store hashes (e.g. `k4bzskch1ps0vms9xvnr28rb31rv8kn9`), real `copying path '/nix/store/…' from 'https://cache.nixos.org'...` lines with unique paths, listed `  /nix/store/…` entries under both headers, multi-dot attrPaths, interleaved building/milestones, and unique lines when testing capture completeness (duplicates must not mask a dropped line).
+- Rows required: all R1–R4 acceptance bullets above, including the milestone edge fixtures (N=37, N=100, N=250, overrun 255, multiple headers, copying-before-header, zero total, detail-with-`)`), the no-newline tail `cmp`/summary/live row, the stdout-sentinel row, the preview-quiet row, the targeted-quiet/mode row, the slow/orphan/default-tick rows, the trap-clear sourced assertion, and the real-warning suppression row. Assert stdout and stderr separately wherever D3 matters.
+- Known existing rows that must stay green: preview 248–340, unfree 363–411, excerpt/helper/direct 413–560 (r3ok 550–560 pins quiet default), upgrade 921–1058, rc rows 282–285.
 
-## Decisions (operator, 2026-12-17)
+## Decisions (operator, 2026-12-17; unchanged in rev 2)
 
 - **D1 — progress shape. RULED: (b)** — keep the single `profile upgrade --all` call and stream a filtered view of nix's own stderr (R1) plus the heartbeat; zero extra nix calls, parallelism, atomic apply and a single profile generation preserved. Rejected alternatives: (a) two-phase dry-run plan (13–20s) + per-element `nix build` (1.3–5.1s eval each) + final apply — the only shape giving true per-package completion, at ~+50s overhead and sequentialized builds; (c) per-element `profile upgrade <key>` loop — one evaluation and one profile generation per element (measured `Version 1 → Version 2` per mutation) and partial upgrades on mid-loop failure; (d) heartbeat only — no nix-derived progress.
 - **D2 — live mapping. RULED: R1 table as written** — humanized lines (`Upgrading <display>...`, phase headers, `building <name>`, `fetched <count>/<N> paths...`), not raw nix stderr or phase-headers-only.
