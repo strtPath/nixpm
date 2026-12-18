@@ -1971,6 +1971,10 @@ ${C_B}Notes:${C_RST}
     (Omarchy, Hyprland, Sway, KDE Plasma) is detected.
   * On unsupported desktops you may need to log out and back in for
     .desktop files to become visible.
+  * On the v2 backend, Nix builds uncached packages locally; after a snapshot
+    refresh a multi-package "upgrade" can take many minutes even when their
+    versions do not change. The "upgrading... Ns" heartbeat shows it is still
+    working.
   * The FIRST "search" builds a local index by evaluating all of nixpkgs —
     minutes on a modest machine. After that, searches are instant greps
     until the index goes stale. "nixpm update" refreshes packages but does
