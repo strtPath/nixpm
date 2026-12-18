@@ -1,8 +1,8 @@
 # Install confirmation spec — v2 `install` (and `remove`) success lines
 
-Status: DRAFT rev 1 — awaiting operator rulings on D1–D2.
+Status: DRAFT rev 1 — operator ruled D1=(b) and D2=(a) on 2026-12-18; awaiting senior sign-off.
 
-Base: dev @ `339d236f8c0ef2e4729a9ad89a35a58c4a687b6f` (line citations verified against this SHA; issue #53).
+Base: dev @ `cf36fdb0cb80f8ab0764ef7bdcaa55213aed3ed7` (PR #51 docs-only moved dev from 339d236; line citations below were first verified at 339d236 and re-checked here — install/tests line numbers unchanged; issue #53).
 
 ## Context (live probes)
 
@@ -13,7 +13,7 @@ Base: dev @ `339d236f8c0ef2e4729a9ad89a35a58c4a687b6f` (line citations verified 
 
 ## Requirements
 
-Operator-ruled: <pending>.
+Operator-ruled 2026-12-18: D1=(b) v2 `install` + `remove`; D2=(a) v1 parity wording/placement.
 
 ### R1 — v2 install prints one success line per package
 
@@ -25,7 +25,7 @@ Acceptance:
 - Nix failure (new shim knob, R5): rc 1, existing `Install failed for 'hello'. ...` die message present, no `Installed hello.` line.
 - Nix stderr output during a successful install (e.g. a warning line) still precedes the `Installed <pkg>.` line.
 
-### R2 — v2 remove parity (if D1 rules both)
+### R2 — v2 remove parity
 
 Change: in `_remove_v2`, after the nix remove succeeds (after 1080–1082), print `ok "Removed ${pkg}."` (v1 parity, 1469), before the path-element GC hint (1083–1086) and before the next package.
 
@@ -48,7 +48,7 @@ Acceptance:
 - New rows: R1/R2 acceptance bullets above, asserting the exact `==> Installed <pkg>.` / `==> Removed <pkg>.` text (ok() prefix) and order, success and failure for both verbs, multi-package ordering, and the path-element GC-hint ordering.
 - Existing rows stay green: v2 install 731–735, v2 remove 763–767, unfree rows 1041–1053 and 1596–1628, no-jq rows 758–759; suite + shellcheck clean. Report measured suite count (baseline at 339d236: 708 pass / 0 fail).
 
-## Decisions
+## Decisions (operator, 2026-12-18)
 
-- **D1 — scope.** (a) v2 `install` only (matches the reported blank ending). (b) **[recommended]** v2 `install` + `remove` (the same gap exists in `_remove_v2`; v1 prints both; one parity change). Choose (a) or (b).
-- **D2 — wording/placement.** (a) **[recommended]** exact v1 parity: `ok "Installed ${pkg}."` / `ok "Removed ${pkg}."` in the per-package loop (after each successful nix call, before the next package/reload/path hint). (b) alternative wording (e.g. include version or say "added") — costs extra eval or diverges from v1. Choose (a) or specify (b).
+- **D1 — scope. RULED: (b)** — v2 `install` + `remove`. `_remove_v2` has the same missing-success-line gap as `_install_v2`; v1 prints both `Installed ${pkg}.` and `Removed ${pkg}.`; fixing both gives v2 parity in one change with the same risk as (a). Rejected: (a) install only.
+- **D2 — wording/placement. RULED: (a)** — exact v1 parity: `ok "Installed ${pkg}."` / `ok "Removed ${pkg}."` after each successful per-package nix call, before the next package or reload/path hint. Rejected: alternative wording/version line.
