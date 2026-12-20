@@ -123,6 +123,17 @@ if [[ "\$*" == *"profile upgrade"* ]]; then
   if [[ -n "\${NIXPM_TEST_UPGRADE_OUT:-}" ]]; then cat "\$NIXPM_TEST_UPGRADE_OUT" >&2; fi
   exit 0
 fi
+if [[ -n "\${NIXPM_TEST_INSTALL_FAIL:-}" && "\$*" == *"profile install"* ]]; then
+  echo "error: simulated profile install failure" >&2
+  exit "\$NIXPM_TEST_INSTALL_FAIL"
+fi
+if [[ -n "\${NIXPM_TEST_REMOVE_FAIL:-}" && "\$*" == *"profile remove"* ]]; then
+  echo "error: simulated profile remove failure" >&2
+  exit "\$NIXPM_TEST_REMOVE_FAIL"
+fi
+if [[ -n "\${NIXPM_TEST_PROFILE_STDERR:-}" && ( "\$*" == *"profile install"* || "\$*" == *"profile remove"* ) ]]; then
+  echo "\$NIXPM_TEST_PROFILE_STDERR" >&2
+fi
 for a in "\$@"; do [[ "\$a" == "search" ]] && { printf '* libc\n  The aXb C library\n'; exit 0; }; done
 exit 0
 EOF
@@ -1032,6 +1043,116 @@ printf '%s' "$r" | grep -q 'no flake source' && ck "$r" "no-targeted-path-note" 
 r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" NIXPM_TEST_UPGRADE_FAIL=7 run "$V2P" upgrade hello 2>&1)"; rc=$?
 ck "$rc" 7 "targeted upgrade failure rc=nix's rc (7)"
 printf '%s' "$r" | grep -q "upgrade failed (exit 7).*hello" && ck ok ok "targeted failure names the package and the rc" || ck "$r" "warn-pkg" "targeted failure warning"
+
+step "issue #53: v2 install/remove success lines and failure knobs"
+I53O="$TMP/i53.out"; I53E="$TMP/i53.err"
+
+# R1: single v2 install — exact success line on stdout only.
+: > "$TMP/log"
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello >"$I53O" 2>"$I53E"; rc=$?
+ck "$rc" 0 "issue #53: single install rc=0"
+ck "$(grep -cxF '==> Installed hello.' "$I53O")" 1 "issue #53: single install prints exact Installed line once on stdout"
+ck "$(grep -cxF '==> Installed hello.' "$I53E")" 0 "issue #53: single install success line absent from stderr"
+awk '$0 == "==> Installing hello..." {i1=NR} $0 == "==> Installed hello." {d1=NR} END {exit !(i1 && d1 && i1<d1)}' "$I53O" \
+  && ck ok ok "issue #53: Installing hello... precedes Installed hello." \
+  || ck "$(cat "$I53O")" "install-order" "issue #53 single install order"
+grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "issue #53: single install logged profile install" || ck "$(cat "$TMP/log")" "profile-install" "issue #53 install call logged"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "issue #53 single install makes ZERO nix-env/nix-channel calls" || ck ok ok "issue #53 single install never calls nix-env or nix-channel"
+ck "$(grep -c 'simulated profile .* failure' "$I53E")" 0 "issue #53: unset failure knobs stay inert"
+
+# R1: multi-package install — one confirmation per package, in order.
+: > "$TMP/log"
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello neovim >"$I53O" 2>"$I53E"; rc=$?
+ck "$rc" 0 "issue #53: multi install rc=0"
+awk '$0 == "==> Installing hello..." {i1=NR} $0 == "==> Installed hello." {d1=NR} $0 == "==> Installing neovim..." {i2=NR} $0 == "==> Installed neovim." {d2=NR} END {exit !(i1 && d1 && i2 && d2 && i1<d1 && d1<i2 && i2<d2)}' "$I53O" \
+  && ck ok ok "issue #53: multi install confirms each package in order" \
+  || ck "$(cat "$I53O")" "multi-order" "issue #53 multi install order"
+ck "$(grep -c '^==> Installed ' "$I53O")" 2 "issue #53: multi install prints exactly two Installed lines"
+
+# R1: install failure — die as before, no success line.
+: > "$TMP/log"
+r="$(NIXPM_TEST_INSTALL_FAIL=1 NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 1 "issue #53: install failure rc=1"
+printf '%s\n' "$r" | grep -qF "Install failed for 'hello'." && ck ok ok "issue #53: install failure keeps existing die message" || ck "$r" "install-failed-msg" "issue #53 install die message"
+ck "$(printf '%s\n' "$r" | grep -cxF '==> Installed hello.')" 0 "issue #53: install failure prints zero success lines"
+grep -q 'profile install nixpkgs#hello' "$TMP/log" && ck ok ok "issue #53: failed install still logged the profile install call" || ck "$(cat "$TMP/log")" "profile-install" "issue #53 failed install log"
+
+# R1: nix stderr warning lands before the success line (separate captures
+# prove the stream, combined capture proves the order).
+: > "$TMP/log"
+NIXPM_TEST_PROFILE_STDERR='warning: simulated nix warning' NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello >"$I53O" 2>"$I53E"; rc=$?
+ck "$rc" 0 "issue #53: stderr fixture install rc=0"
+grep -qxF 'warning: simulated nix warning' "$I53E" && ck ok ok "issue #53: simulated nix warning lands on stderr" || ck "$(cat "$I53E")" "warning-line" "issue #53 stderr warning"
+grep -qxF '==> Installed hello.' "$I53O" && ck ok ok "issue #53: stderr fixture install still prints success on stdout" || ck "$(cat "$I53O")" "installed-line" "issue #53 stderr fixture success"
+r="$(NIXPM_TEST_PROFILE_STDERR='warning: simulated nix warning' NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" install hello 2>&1)"; rc=$?
+ck "$rc" 0 "issue #53: combined-capture stderr fixture rc=0"
+printf '%s\n' "$r" | awk '$0 == "warning: simulated nix warning" {w=NR} $0 == "==> Installed hello." {d=NR} END {exit !(w && d && w<d)}' \
+  && ck ok ok "issue #53: combined capture puts the nix warning before Installed hello." \
+  || ck "$r" "warning-order" "issue #53 combined stderr order"
+
+# R2: single v2 remove — exact success line on stdout only.
+: > "$TMP/log"
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello >"$I53O" 2>"$I53E"; rc=$?
+ck "$rc" 0 "issue #53: single remove rc=0"
+ck "$(grep -cxF '==> Removed hello.' "$I53O")" 1 "issue #53: single remove prints exact Removed line once on stdout"
+ck "$(grep -cxF '==> Removed hello.' "$I53E")" 0 "issue #53: single remove success line absent from stderr"
+awk '$0 == "==> Removing hello..." {i1=NR} $0 == "==> Removed hello." {d1=NR} END {exit !(i1 && d1 && i1<d1)}' "$I53O" \
+  && ck ok ok "issue #53: Removing hello... precedes Removed hello." \
+  || ck "$(cat "$I53O")" "remove-order" "issue #53 single remove order"
+grep -q 'profile remove 9223372036854775807' "$TMP/log" && ck ok ok "issue #53: single remove logged profile remove key" || ck "$(cat "$TMP/log")" "profile-remove" "issue #53 remove call logged"
+v1calls && ck "$(cat "$TMP/log")" "no-v1calls" "issue #53 single remove makes ZERO nix-env/nix-channel calls" || ck ok ok "issue #53 single remove never calls nix-env or nix-channel"
+
+# R2: multi-package remove — one confirmation per package, in order.
+: > "$TMP/log"
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello neovim >"$I53O" 2>"$I53E"; rc=$?
+ck "$rc" 0 "issue #53: multi remove rc=0"
+awk '$0 == "==> Removing hello..." {i1=NR} $0 == "==> Removed hello." {d1=NR} $0 == "==> Removing neovim..." {i2=NR} $0 == "==> Removed neovim." {d2=NR} END {exit !(i1 && d1 && i2 && d2 && i1<d1 && d1<i2 && i2<d2)}' "$I53O" \
+  && ck ok ok "issue #53: multi remove confirms each package in order" \
+  || ck "$(cat "$I53O")" "multi-remove-order" "issue #53 multi remove order"
+ck "$(grep -c '^==> Removed ' "$I53O")" 2 "issue #53: multi remove prints exactly two Removed lines"
+
+# R2: remove failure — die as before, no success line.
+: > "$TMP/log"
+r="$(NIXPM_TEST_REMOVE_FAIL=1 NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist" run "$V2P" remove hello 2>&1)"; rc=$?
+ck "$rc" 1 "issue #53: remove failure rc=1"
+printf '%s\n' "$r" | grep -qF "Remove failed for 'hello'." && ck ok ok "issue #53: remove failure keeps existing die message" || ck "$r" "remove-failed-msg" "issue #53 remove die message"
+ck "$(printf '%s\n' "$r" | grep -cxF '==> Removed hello.')" 0 "issue #53: remove failure prints zero success lines"
+grep -q 'profile remove 9223372036854775807' "$TMP/log" && ck ok ok "issue #53: failed remove logged the profile remove call" || ck "$(cat "$TMP/log")" "profile-remove" "issue #53 failed remove log"
+
+# R2: path element, matched by name: pkg (not the store key) is echoed and
+# the GC hint still follows the success line.
+cat > "$TMP/plist.path" <<'EOF'
+{"version":1,"elements":{"/nix/store/aaaahellostorehash00000-hello-2.12.1":{"active":true,"priority":5,"name":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":""}}}
+EOF
+: > "$TMP/log"
+NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.path" run "$V2P" remove hello >"$I53O" 2>"$I53E"; rc=$?
+ck "$rc" 0 "issue #53: path-element remove rc=0"
+ck "$(grep -cxF '==> Removed hello.' "$I53O")" 1 "issue #53: path-element remove names the package, not the key"
+rl="$(grep -nxF '==> Removed hello.' "$I53O" | cut -d: -f1)"
+gl="$(grep -nxF "  Run 'nix-store --gc' to reclaim disk space." "$I53O" | cut -d: -f1)"
+[[ -n "$rl" && -n "$gl" && "$rl" -lt "$gl" ]] && ck ok ok "issue #53: Removed hello. precedes the GC hint" || ck "$rl/$gl" "removed<gc" "issue #53 path-element order"
+grep -qF 'profile remove /nix/store/aaaahellostorehash00000-hello-2.12.1' "$TMP/log" && ck ok ok "issue #53: path-element remove logged the exact path key" || ck "$(cat "$TMP/log")" "profile-remove-path" "issue #53 path key logged"
+
+# R2: no-match and ambiguous-match removes keep the existing dies and print
+# no success line.
+cat > "$TMP/plist.nomatch" <<'EOF'
+{"version":1,"elements":{"3221225472":{"active":true,"name":null,"attrPath":"neovim","storePaths":["/nix/store/bbbaenevimstorehash0000-neovim-0.10.0-bin"],"originalUrl":"github:NixOS/nixpkgs","inactive":false}}}
+EOF
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.nomatch" run "$V2P" remove hello 2>&1)"; rc=$?
+ck "$rc" 1 "issue #53: no-match remove rc=1"
+printf '%s\n' "$r" | grep -qF "No installed element matches 'hello'." && ck ok ok "issue #53: no-match remove keeps existing die message" || ck "$r" "nomatch-msg" "issue #53 no-match message"
+ck "$(printf '%s\n' "$r" | grep -cxF '==> Removed hello.')" 0 "issue #53: no-match remove prints zero success lines"
+
+cat > "$TMP/plist.ambig" <<'EOF'
+{"version":1,"elements":{"111":{"active":true,"name":"hello","storePaths":["/nix/store/aaaahellostorehash00000-hello-2.12.1"],"originalUrl":""},"222":{"active":true,"name":"hello","storePaths":["/nix/store/ddddhellostorehash00000-hello-2.12.1"],"originalUrl":""}}}
+EOF
+: > "$TMP/log"
+r="$(NIXPM_PROFILE_DIR="$VP" NIXPM_TEST_PLIST="$TMP/plist.ambig" run "$V2P" remove hello 2>&1)"; rc=$?
+ck "$rc" 1 "issue #53: ambiguous remove rc=1"
+printf '%s\n' "$r" | grep -qF "'hello' matches several installed elements:" && ck ok ok "issue #53: ambiguous remove lists candidates" || ck "$r" "ambig-list" "issue #53 ambiguous list message"
+printf '%s\n' "$r" | grep -qF 'Remove by the exact element key' && ck ok ok "issue #53: ambiguous remove names the exact-key remedy" || ck "$r" "ambig-hint" "issue #53 ambiguous remedy"
+ck "$(printf '%s\n' "$r" | grep -cxF '==> Removed hello.')" 0 "issue #53: ambiguous remove prints zero success lines"
 
 step "issue #17: NIXPM_ALLOW_UNFREE per call site (install, upgrade --all, targeted)"
 NIXPREFIX='nix --extra-experimental-features nix-command --extra-experimental-features flakes'
