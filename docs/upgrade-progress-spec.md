@@ -1,14 +1,16 @@
 # Upgrade progress spec — live feedback for v2 `nixpm upgrade`
 
-Status: DRAFT rev 3 — operator ruled the D-list 2026-12-17: D1=(b) filtered live stream of nix's
-stderr during the single `--all` call, D2=R1 mapping as written, D3=stderr, D4=preview unchanged
-for now, D5=heartbeat in. Rev 2 folded senior round-1 NO-GO 5/10; rev 3 folds the senior round-2
-GO 8/10 residual rulings H1, M1–M4, N1–N4 and explicit rulings 1–10
+Status: SIGNED OFF — senior round-3 GO 9/10 at rev 3, 2026-12-17
+(~/.hermes/reviews/nixpm-upgrade-progress-card-seniordev-verdict-r3.txt). Operator ruled the D-list
+2026-12-17: D1=(b) filtered live stream of nix's stderr during the single `--all` call, D2=R1
+mapping as written, D3=stderr, D4=preview unchanged for now, D5=heartbeat in. Rev 2 folded senior
+round-1 NO-GO 5/10; rev 3 folds the senior round-2 GO 8/10 residual rulings H1, M1–M4, N1–N4 and
+explicit rulings 1–10
 (~/.hermes/reviews/nixpm-upgrade-progress-card-seniordev-verdict-r2.txt): trap clear in helper
 scope, awk `fflush()`/read-loop flush seam, raw-capture observation and live-path post-processing
 rows, large-volume early-exit fixture, pinned milestone edge sequences, FAIL+sleep / tick
-validation / default-tick rows, split OUT/FAIL warning assertions, third warning family. Awaiting
-final confirming review.
+validation / default-tick rows, split OUT/FAIL warning assertions, third warning family.
+Implemented in #49.
 
 Base: dev @ `d192b07ccdc73032571c1885f7c91bc1434b5d7b` (every line citation re-verified against this SHA; the installed `~/.local/bin/nixpm` sha256 `559f085e…` equals `git show d192b07:bin/nixpm`).
 
