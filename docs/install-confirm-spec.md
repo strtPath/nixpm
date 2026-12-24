@@ -1,9 +1,11 @@
 # Install confirmation spec — v2 `install` (and `remove`) success lines
 
-Status: DRAFT rev 2 — operator ruled D1=(b) and D2=(a) on 2026-12-18; rev 2 folds the senior
-round-1 NO-GO 7/10 minimum fix list (~/.hermes/reviews/nixpm-install-confirm-card-seniordev-verdict-r1.txt; H1–H2, M1–M4, N1–N4): exact shim hooks and
-`NIXPM_TEST_PROFILE_STDERR` fixture, line-exact/count/stdout assertions, corrected anchors and
-wording, no-match/ambiguous/path-element rows. Awaiting senior sign-off.
+Status: SIGNED OFF — senior round-2 GO 9/10 at rev 2, 2026-12-19
+(~/.hermes/reviews/nixpm-install-confirm-card-seniordev-verdict-r2.txt). Operator ruled D1=(b) and
+D2=(a) on 2026-12-18; rev 2 folds the senior round-1 NO-GO 7/10 minimum fix list
+(~/.hermes/reviews/nixpm-install-confirm-card-seniordev-verdict-r1.txt; H1–H2, M1–M4, N1–N4): exact
+shim hooks and `NIXPM_TEST_PROFILE_STDERR` fixture, line-exact/count/stdout assertions, corrected
+anchors and wording, no-match/ambiguous/path-element rows. Implemented in #55.
 
 Base: dev @ `cf36fdb0cb80f8ab0764ef7bdcaa55213aed3ed7` (PR #51 moved dev from 339d236 with
 docs/help text only; install/tests anchors unchanged; issue #53).
