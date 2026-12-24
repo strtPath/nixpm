@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.4
+
+- `upgrade` on the v2 backend shows live progress while nix works instead of
+  leaving the `==> Upgrading all installed packages...` header on screen until
+  the summary. It streams a filtered view of nix's stderr: each package as nix
+  resolves it (`Upgrading age...`), the build and fetch phase headers,
+  `building <name>` lines, fetch milestones every 100 paths, and an
+  `upgrading... <n>s` heartbeat every 10 seconds. Progress and the heartbeat
+  go to stderr, while the header and summary stay on stdout so a redirected
+  run still records only what changed. Targeted upgrades show the same view
+  without a duplicate package line, and the `update` preview stays
+  summary-only.
+- `install` and `remove` on the v2 backend print a per-package confirmation
+  line on success (`==> Installed <pkg>.` / `==> Removed <pkg>.`), matching
+  the v1 wording (issue #53).
+- README and `nixpm --help` explain that Nix builds uncached packages locally,
+  so a multi-package upgrade after a snapshot refresh can take many minutes
+  even when no version changes, and that the heartbeat shows the command is
+  still working (issue #50).
+
 ## v0.4.3
 
 - No-argument verbs refuse stray positional arguments instead of ignoring them:
