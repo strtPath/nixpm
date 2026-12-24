@@ -32,7 +32,7 @@ fi
 # ---------------------------------------------------------------------------
 # Hardcoded globals (override via config or env)
 # ---------------------------------------------------------------------------
-readonly NIXPM_VERSION="0.4.3"
+readonly NIXPM_VERSION="0.4.4"
 
 # ---------------------------------------------------------------------------
 # Configuration (sourced from file, optional)
@@ -54,6 +54,8 @@ NIXPM_RESTART_MENU="${NIXPM_RESTART_MENU:-auto}"
 # Test hooks for the RAM gate (normally /proc + /sys paths):
 : "${NIXPM_MEMINFO_FILE:=/proc/meminfo}"
 : "${NIXPM_CGROUP_FILE:=}"   # empty = auto-detect cgroup v2 then v1 limit
+# Test hook for the live upgrade heartbeat interval (seconds):
+: "${NIXPM_UPGRADE_TICK_SECS:=10}"
 
 # ---------------------------------------------------------------------------
 # Terminal colors
@@ -839,18 +841,62 @@ _update_index_v2() {
   return "$rc"
 }
 
-# Like _upgrade_run but v2: nix writes "upgrading ..." lines to stderr.
-# Only genuine upgrade lines reach the summary file — the `warning: path
-# ... not added from a flake` noise is never echoed (the count is read
-# from profile list --json instead) and never counted as an upgrade.
-_upgrade_run_v2() {
-  local sumfile="$1"
-  shift
-  local errfile rc=0 uv
-  errfile="$(mktemp)" || die "Failed to create a temporary file."
-  # `|| rc=$?`: a bare call aborts under set -e at the assignment and skips
-  # the summary and the cleanup (review H2).
-  "$@" 2>"$errfile" >/dev/null || rc=$?
+# Resolve the live-upgrade heartbeat interval (seconds): a positive integer,
+# else the default 10.
+_upgrade_tick_secs() {
+  local v="${1:-}"
+  if [[ "$v" =~ ^[0-9]+$ ]] && (( 10#$v > 0 )); then
+    printf '%s\n' "$((10#$v))"
+  else
+    printf '10\n'
+  fi
+}
+
+# Filter nix's stderr into the short live upgrade view. Total by construction:
+# reads every line to EOF (including an unterminated final line), flushes every
+# emitted line immediately via printf, never exits early, and always succeeds.
+# Milestones count only `^copying path ` lines (listed `/nix/store/...` lines,
+# warnings, errors, unpacking and every other line are suppressed).
+_upgrade_v2_live_filter() {
+  local mode="$1" line attr disp copied=0 total=""
+  local re_upg="^upgrading '([^']+)' from flake '[^']+' to '[^']+'$"
+  local re_deriv="^these ([0-9]+) derivations will be built:$"
+  local re_fetch="^these ([0-9]+) paths will be fetched \((.*)\):$"
+  local re_build="^building '/nix/store/([0-9a-z]{32})-([^']+)\.drv'\.\.\.$"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ $line == "copying path "* ]]; then
+      copied=$((copied + 1))
+      if [[ -n "$total" ]] && (( copied > total )); then
+        :
+      elif [[ -n "$total" ]] && (( copied == total )); then
+        printf '  fetched %d/%d paths...\n' "$copied" "$total"
+      elif [[ -n "$total" ]] && (( copied % 100 == 0 )); then
+        printf '  fetched %d/%d paths...\n' "$copied" "$total"
+      fi
+    elif [[ $line =~ $re_upg ]]; then
+      if [[ "$mode" == "all" ]]; then
+        attr="${BASH_REMATCH[1]}"
+        disp="${attr##*.}"
+        printf '  Upgrading %s...\n' "$disp"
+      fi
+    elif [[ $line =~ $re_deriv ]]; then
+      printf '  Building %s derivation(s)...\n' "${BASH_REMATCH[1]}"
+    elif [[ $line =~ $re_fetch ]]; then
+      total=$((10#${BASH_REMATCH[1]}))
+      printf '  Fetching %s path(s) (%s)...\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ $line =~ $re_build ]]; then
+      printf '  building %s\n' "${BASH_REMATCH[2]}"
+    fi
+  done
+  return 0
+}
+
+# Shared post-processing for the quiet and live upgrade runners: collect the
+# genuine upgrade lines, show the last error block (and unfree hint) on
+# failure, and remove the raw stderr temp file. Always succeeds; callers
+# return the captured nix rc themselves.
+_upgrade_run_v2_finish() {
+  local sumfile="$1" errfile="$2" rc="$3" uv
   grep -E "^upgrading " "$errfile" >> "$sumfile" || true
   if [[ "$rc" -ne 0 ]]; then
     # nix puts its human reason at the END of stderr: fetch chatter first,
@@ -880,6 +926,62 @@ _upgrade_run_v2() {
     fi
   fi
   rm -f "$errfile"
+  return 0
+}
+
+# Like _upgrade_run but v2: nix writes "upgrading ..." lines to stderr.
+# Only genuine upgrade lines reach the summary file — the `warning: path
+# ... not added from a flake` noise is never echoed (the count is read
+# from profile list --json instead) and never counted as an upgrade.
+_upgrade_run_v2() {
+  local sumfile="$1"
+  shift
+  local errfile rc=0
+  errfile="$(mktemp)" || die "Failed to create a temporary file."
+  # `|| rc=$?`: a bare call aborts under set -e at the assignment and skips
+  # the summary and the cleanup (review H2).
+  "$@" 2>"$errfile" >/dev/null || rc=$?
+  _upgrade_run_v2_finish "$sumfile" "$errfile" "$rc"
+  return "$rc"
+}
+
+# Live variant used by the v2 upgrade verb: same raw capture, rc and
+# post-processing as _upgrade_run_v2, plus a filtered progress view on stderr
+# and a heartbeat ticker while the nix call runs. The pipeline is synchronous
+# so it drains before grep/summary/cleanup; rc comes from nix (PIPESTATUS[0]).
+_upgrade_run_v2_live() {
+  local sumfile="$1" mode="$2"
+  shift 2
+  local errfile rc=0 hb="" tick
+  local -a st=()
+  errfile="$(mktemp)" || die "Failed to create a temporary file."
+  tick="$(_upgrade_tick_secs "${NIXPM_UPGRADE_TICK_SECS:-}")"
+  # Heartbeat: same 1s-sleep loop as _build_search_index. Stop and wait for
+  # the ticker right after the pipeline drains, and clear the traps directly
+  # in this helper's own scope (a clear inside a nested function does not
+  # persist on bash 5.3).
+  _stop_hb() {
+    [[ -n "${hb:-}" ]] && { kill "$hb" 2>/dev/null || true; wait "$hb" 2>/dev/null || true; hb=""; }
+    return 0
+  }
+  trap '_stop_hb' RETURN INT TERM
+  (
+    n=0
+    while sleep 1; do
+      n=$((n + 1))
+      (( n % tick == 0 )) && printf '  upgrading... %ss\n' "$n" >&2
+    done
+  ) &
+  hb=$!
+  if "$@" 2>&1 >/dev/null | tee "$errfile" | _upgrade_v2_live_filter "$mode" >&2; then
+    st=("${PIPESTATUS[@]}")
+  else
+    st=("${PIPESTATUS[@]}")
+  fi
+  rc=${st[0]:-0}
+  _stop_hb
+  trap - RETURN INT TERM
+  _upgrade_run_v2_finish "$sumfile" "$errfile" "$rc"
   return "$rc"
 }
 
@@ -957,6 +1059,7 @@ _install_v2() {
     if ! _nix_x_unfree profile install "${NIXPM_NIXPKGS}#${pkg}"; then
       die "Install failed for '${pkg}'. If it is not in the default package set, try a fully qualified attribute path (e.g. python3Packages.requests)."
     fi
+    ok "Installed ${pkg}."
   done
 }
 
@@ -978,6 +1081,7 @@ _remove_v2() {
     if ! _nix_x profile remove "$key"; then
       die "Remove failed for '${pkg}'."
     fi
+    ok "Removed ${pkg}."
     if [[ "$key" == /* ]]; then
       # Deleting a path element can leave the environment's GC roots
       # uncollected; nix's own error says to garbage-collect.
@@ -1131,7 +1235,7 @@ _upgrade_v2() {
 
   if [[ $# -eq 0 ]]; then
     out "Upgrading all installed packages..."
-    _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade --all || {
+    _upgrade_run_v2_live "$sumfile" all _nix_x_unfree profile upgrade --all || {
       rc=$?
       warn "nix profile upgrade failed (exit $rc) — no upgrades were confirmed."
       rm -f "$sumfile"
@@ -1154,7 +1258,7 @@ _upgrade_v2() {
       fi
       key="$keys"
       out "Upgrading ${pkg}..."
-      _upgrade_run_v2 "$sumfile" _nix_x_unfree profile upgrade "$key" || {
+      _upgrade_run_v2_live "$sumfile" targeted _nix_x_unfree profile upgrade "$key" || {
         rc=$?
         warn "nix profile upgrade failed (exit $rc) for '${pkg}'."
         rm -f "$sumfile"
@@ -1869,6 +1973,10 @@ ${C_B}Notes:${C_RST}
     (Omarchy, Hyprland, Sway, KDE Plasma) is detected.
   * On unsupported desktops you may need to log out and back in for
     .desktop files to become visible.
+  * On the v2 backend, Nix builds uncached packages locally; after a snapshot
+    refresh a multi-package "upgrade" can take many minutes even when their
+    versions do not change. The "upgrading... Ns" heartbeat shows it is still
+    working.
   * The FIRST "search" builds a local index by evaluating all of nixpkgs —
     minutes on a modest machine. After that, searches are instant greps
     until the index goes stale. "nixpm update" refreshes packages but does
